@@ -1,0 +1,22 @@
+# systemd user service, started daily by neofind-rank.timer: measures the
+# detections of visits whose W3 FITS are still here (before the review
+# settles them and the FITS go) on their images (neowise.rankimg), then
+# retrains the P(real) model and rescores every detection (neowise.rank).
+# CPU only, lowest priority: never the GPU, where the campaign would yield.
+#
+#   cp scripts/neofind-rank.service scripts/neofind-rank.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now neofind-rank.timer
+[Unit]
+Description=NEOfind P(real): image features of new visits, then retrain
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/source/NEOfind
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/source/NEOfind/.venv/bin/python -m neowise rank %h/neofind/campaign_w3w4 --images --workers 4 --threads 4 --train
+StandardOutput=append:%h/neofind/rank_daily.out
+StandardError=inherit
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=12h

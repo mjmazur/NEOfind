@@ -45,8 +45,18 @@ def clip_stamp(st: np.ndarray, r0: int, c0: int, shape):
 
 
 def separable_correlate(image: np.ndarray, kernel_1d: np.ndarray) -> np.ndarray:
-    out = correlate1d(image, kernel_1d, axis=0, mode="constant", cval=0.0)
-    return correlate1d(out, kernel_1d, axis=1, mode="constant", cval=0.0)
+    """``image`` correlated with ``kernel_1d`` along both axes (NumPy or CuPy)."""
+    from .xp import of, to
+    xp, ndi = of(image)
+    if xp is np:
+        out = correlate1d(image, kernel_1d, axis=0, mode="constant", cval=0.0)
+        return correlate1d(out, kernel_1d, axis=1, mode="constant", cval=0.0)
+    # SciPy sums in double (rounding to the input's type after each axis);
+    # CuPy sums in the input's type: double in, rounded the same way.
+    k = to(xp, np.asarray(kernel_1d, np.float64))
+    dt = image.dtype
+    out = ndi.correlate1d(image.astype(np.float64), k, axis=0, mode="constant", cval=0.0).astype(dt)
+    return ndi.correlate1d(out.astype(np.float64), k, axis=1, mode="constant", cval=0.0).astype(dt)
 
 
 def centered_kernel(sigma: float) -> np.ndarray:

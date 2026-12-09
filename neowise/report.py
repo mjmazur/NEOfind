@@ -7,9 +7,11 @@ catalogued (those moving unlike a main-belt asteroid first), the catalogued
 asteroids WISE saw before they were discovered, the search's detection
 limit, the astrometry, what the review has left, and warnings (false tracks
 near the galactic plane, suspiciously bright detections). Then a table of
-the detections not catalogued, the plots with what each shows, and the
-asteroids seen before discovery. Drawn with matplotlib (no other PDF
-library needed).
+the detections not catalogued, the sky map, the plots with what each shows
+(the orbits with their tables), the asteroids seen before discovery and how
+the results were made; last, the cutout sheets of the detections not
+catalogued, so every plot and table comes before the images. Drawn with
+matplotlib (no other PDF library needed).
 """
 
 import json
@@ -23,6 +25,7 @@ import numpy as np
 
 from . import campaign as C
 from . import plots as P
+from . import value as V
 
 A4 = (8.27, 11.69)  # inches
 MARGIN = 0.7
@@ -35,19 +38,39 @@ CAPTIONS = {
                     "least {snr_floor}) by rate and by orbit class. Bars: 68% interval. This is the search's detection limit.",
     "motion": "Each confirmed or likely detection's motion along and across the ecliptic. Catalogued main-belt asteroids "
               "form the clump (dashed: 5σ of it); a detection not catalogued far from it doesn't move like a main-belt "
-              "asteroid, the first sign of a near-Earth object.",
+              "asteroid, the first sign of a near-Earth object. Numbers: the 25 most unusual in each panel (the gallery lists them all).",
     "gallery": "The confirmed and likely detections with no catalogued asteroid there, the most unusual motion first, "
                "with their cutout sheets.",
+    "orbits": "Orbits of the confirmed and likely detections not catalogued, from each one's ~1-day arc by systematic ranging "
+              "(trial distances and radial speeds, each fitted to the per-frame positions), weighted by the catalogued asteroids' "
+              "orbits (population prior) and, where W4 was measured, by the W3/W4 thermal colour. A day's arc pins down distance "
+              "and inclination; a and e follow mostly from the prior. Where the prior can't place an orbit (median e above 0.6) "
+              "the flat-prior fit is shown. Left: each one's most probable orbit (dashed: fair or poor fit) and its sample orbits' "
+              "positions at the time, the likely NEOs (both priors) in bold purple and the 20 likeliest numbered; right: medians with 68% ranges over the catalogued asteroids found (grey). Inclination "
+              "runs 0-180°: below 90° (dashed) prograde orbits, above it retrograde ones.",
     "astrometry": "The catalogued detections' measured positions minus the catalogue's (SkyBoT, shifted to the "
-                  "spacecraft), per frame and per detection: what the positions in an MPC submission are worth.",
+                  "spacecraft), per frame and per detection: what the positions in an MPC submission are worth. Corrected "
+                  "for the W3 centroid offset (a Gaussian fit against WISE's PSF-fit convention, measured on field "
+                  "stars), subtracted in each frame's detector coordinates.",
     "discovery": "For each catalogued asteroid confirmed or likely: its discovery date minus the date of the earliest WISE "
                  "image it was found on; right of zero, WISE saw it before it was discovered. Numbered asteroids: their "
                  "credited discovery (JPL's Small-Body Database). Unnumbered ones have none, so the date their provisional "
                  "designation encodes (to a half month) stands in.",
     "scores": "Detections by track score and verdict, and per score the fraction of those reviewed judged real. The "
               "review goes in a random order, so this estimates how many of those not yet reviewed are real.",
-    "brightness": "W3 magnitudes of the confirmed and likely detections: the catalogued as a histogram, each one not "
-                  "catalogued as a dot.",
+    "brightness": "W3 magnitudes of the confirmed and likely detections: the catalogued as bars, those not catalogued "
+                  "as an orange outline over the same bins (log scale), the five brightest numbered.",
+    "vmag": "The catalogued asteroids confirmed or likely, by their visible (V) magnitude at the time of the images as "
+            "SkyBoT predicts it from their orbits and absolute magnitudes (not measured here; good to about 0.3-0.5 mag). "
+            "Left: how many at each V; right: V against the W3 magnitude this search measured. The spread across is "
+            "albedo and distance: a dark asteroid is faint in V but bright in W3, which is why a thermal-infrared search "
+            "reaches V 22-23.",
+    "single_frame": "The catalogued asteroids confirmed or likely, by their signal-to-noise z in their best single frame "
+                    "(the matched filter's, along the track found; one image alone). Left: how many at each z; shaded: "
+                    "below 5 on every frame, which a person or a single-frame search would not see on any one image, so "
+                    "found only by stacking the frames; dotted: 7, nearer what the eye needs among stars and noise. "
+                    "Right: the share found only by stacking, per 0.5 mag of predicted V. See also Stacking against "
+                    "single frames, which shows this for every detection against its track score.",
     "galactic": "Detections per visit by the field's galactic latitude. Crowded star fields near the plane make false "
                 "tracks: more detections not catalogued there, fewer catalogued ones found.",
     "ecliptic": "Each visit by its field's ecliptic longitude; shaded where the ecliptic is within 10° of the galactic plane.",
@@ -55,13 +78,46 @@ CAPTIONS = {
                     "catalogued asteroid on a searched field.",
     "progress": "Visits searched and their detections over time, from the campaign's log; shaded when the campaign "
                 "wasn't searching.",
+    "neo_methods": "Two ways to tell a near-Earth object from a ~1-day arc. P(NEO): the orbit step's ranging fit to "
+                   "every frame, with the catalogued asteroids found here as a population prior and the W3/W4 colour. "
+                   "digest2 (Keys et al. 2019), the MPC's short-arc classifier, from two of the tracklet's positions "
+                   "and the Pan-STARRS synthetic population (official engine), with H from the W3 flux at albedos "
+                   "0.06, 0.14 and 0.30, or from SkyBoT's predicted V as the MPC runs it. Left: on the confirmed "
+                   "catalogued detections with both scores, the share of the NEAs each flags against the share of the "
+                   "other asteroids, at every threshold (the main belt was scored as a sample and is weighted up to "
+                   "all the confirmed catalogued detections). Right: both scores of each uncatalogued detection "
+                   "confirmed or judged likely, over the catalogued ones.",
 }
+# What a detection's track score is (the report's "How the results were made" and the paper's method)
+TRACK_SCORE = [
+    "The track score. Each frame is whitened by its own noise and the stars are removed with the other frames' "
+    "median. For a trial track, the PSF is placed at the track's position on every frame k, which gives two sums: "
+    "the PSF-weighted signal, num_k, and the PSF's weight, den_k. Their ratio num_k / den_k is the source's PSF-fit "
+    "flux on that frame and num_k / sqrt(den_k) its signal-to-noise ratio z_k, the z on the cutout sheets. The track "
+    "score is S = sum num_k / sqrt(sum den_k), the signal-to-noise ratio of the optimally weighted stack of a source "
+    "of constant brightness moving along the track: for frames of equal noise, the sum of the z_k over the square "
+    "root of their number. In the joint search the W4 frames are added in the same way, weighted 0.56 to W3 (the "
+    "median W4/W3 flux ratio of catalogued asteroids).",
+    "Under noise alone S follows a standard normal distribution for any one trial track, but each visit tries "
+    "millions of them, and real frames carry cosmic rays, latent images and star residuals. Frames whose flux "
+    "exceeds the track's median by more than their noise plus a 35% allowance for rotation are left out of S first "
+    "(artefacts add flux), and the threshold a detection must pass is set per visit from a copy of the visit with "
+    "its frame times scrambled, in which nothing real moves along a straight track: the fifth-highest score in that "
+    "copy (at least 6.5) times 1.80, 1.38 or 1.25 for tracks on 3, 4 or at least 5 frames. That gives thresholds of "
+    "about 8-10 along the ecliptic and up to about 15 in the galactic plane. A score of 8 is a source invisible on "
+    "any single frame (z of 2-3 on each of ten frames); a bright asteroid scores several hundred.",
+]
 TITLES = {"completeness": "Completeness", "motion": "Motion", "gallery": "Not catalogued: cutout sheets",
+          "orbits": "Orbits of the detections not catalogued",
           "astrometry": "Astrometry", "discovery": "Seen before discovery", "scores": "Scores",
-          "brightness": "Brightness", "galactic": "Galactic latitude", "ecliptic": "Along the ecliptic",
-          "solar_system": "Solar system", "progress": "Progress"}
-ORDER = ("completeness", "motion", "gallery", "astrometry", "discovery",
-         "scores", "brightness", "galactic", "ecliptic", "solar_system", "progress")
+          "brightness": "Brightness", "vmag": "Visible magnitudes (predicted)",
+          "single_frame": "Seen only by stacking", "galactic": "Galactic latitude", "ecliptic": "Along the ecliptic",
+          "solar_system": "Solar system", "progress": "Progress",
+          "neo_methods": "Near-Earth objects: P(NEO) and digest2"}
+ORDER = ("completeness", "motion", "orbits", "neo_methods", "astrometry", "discovery", *V.NAMES,
+         "scores", "brightness", "vmag", "single_frame", "galactic", "ecliptic", "solar_system", "progress")
+TITLES.update(V.TITLES)
+CAPTIONS.update({k: v.replace("{", "{{").replace("}", "}}") for k, v in V.DESCRIPTIONS.items()})
 
 
 def _date(mjd) -> str:
@@ -93,13 +149,15 @@ def _crossing(bins, level):
 def findings(d: dict, st: dict, include_likely: bool) -> list:
     """The significant findings, most important first, as (heading, text)."""
     out = []
-    which = "confirmed or likely" if include_likely else "confirmed"
+    which = P.which(include_likely).replace(" and ", " or ")
     mot = d["motion"]
     new = [o for o in mot["objects"] if o["catalogue"] == "not catalogued"]
     if new:
         odd = sorted((o for o in new if (o.get("sigma") or 0) > 5), key=lambda o: -o["sigma"])
         txt = (f"{len(new)} {which} detections have no catalogued asteroid there "
-               f"({sum(o['verdict'] == 'confirmed' for o in new)} confirmed, {sum(o['verdict'] == 'likely' for o in new)} likely).")
+               f"({sum(o['verdict'] == 'confirmed' and not o.get('unreviewed') for o in new)} confirmed, "
+               f"{sum(o['verdict'] == 'likely' and not o.get('unreviewed') for o in new)} likely"
+               + (f", {sum(bool(o.get('unreviewed')) for o in new)} not reviewed" if include_likely == P.ALL else "") + ").")
         if odd:
             txt += (f" {len(odd)} move unlike a main-belt asteroid (more than 5σ from the catalogued main belt's motion), "
                     "the first sign of a near-Earth or other unusual object: " +
@@ -111,8 +169,9 @@ def findings(d: dict, st: dict, include_likely: bool) -> list:
                 txt += (" All of them have track scores below 12, where false tracks are commonest: each is worth a "
                         "second look.")
             elif weak:
-                txt += (" Of these, " + ", ".join(f"#{o['id']}" for o in weak) +
-                        " have track scores below 12, where false tracks are commonest: worth a second look.")
+                named = ", ".join(f"#{o['id']}" for o in weak[:20]) + (f" and {len(weak) - 20} more" if len(weak) > 20 else "")
+                txt += (f" Of these, {named} have track scores below 12, where false tracks are commonest: worth a "
+                        "second look.")
         else:
             txt += " All move like main-belt asteroids."
         txt += (" These are 2010 images, so a real one can't be followed up directly; it could be linked to later "
@@ -136,6 +195,11 @@ def findings(d: dict, st: dict, include_likely: bool) -> list:
         txt += (" WISE's own detections were reported to the MPC during the mission, so many of these observations may "
                 "already be in its records: check before submitting them as precoveries.")
         out.append(("Seen before discovery", txt))
+    vh = d.get("value_headlines") or {}
+    for key, head in (("stacking", "Only stacking finds them"), ("wise_catalog", "Against WISE's own catalogue"),
+                      ("orbit_gain", "Precoveries and orbits"), ("yield", "The whole 2010 sky")):
+        if vh.get(key):
+            out.append((head, vh[key]))
     c = d["completeness"]
     if c["n"]:
         s50, s90 = _crossing(c["by_snr"], 0.5), _crossing(c["by_snr"], 0.9)
@@ -152,7 +216,8 @@ def findings(d: dict, st: dict, include_likely: bool) -> list:
     a = d["astrometry"].get("stats")
     if a:
         txt = (f"{a['n_obs']:,} positions of catalogued detections against the catalogue: 68% within {a['p68']}″, 95% within "
-               f"{a['p95']}″ (a WISE pixel is {P.WISE_PIXEL}″). Median offset ΔRA {a['median_dra']:+.2f}″, ΔDec {a['median_ddec']:+.2f}″")
+               f"{a['p95']}″ (a WISE pixel is {P.WISE_PIXEL}″), after correcting the W3 centroid offset "
+               f"({d['astrometry']['centroid_offset_px'][0]:+.3f}, {d['astrometry']['centroid_offset_px'][1]:+.3f} px). Median offset ΔRA {a['median_dra']:+.2f}″, ΔDec {a['median_ddec']:+.2f}″")
         big = max(abs(a["median_dra"]), abs(a["median_ddec"]))
         txt += (", a systematic offset worth correcting before an MPC submission." if big >= 0.15 else ", no significant systematic offset.")
         out.append(("Astrometry", txt))
@@ -259,6 +324,73 @@ class _Doc:
         self.y -= h + 0.12
 
 
+MIN_VALIDATION = 20  # fewer catalogued asteroids: a row's percentages mean little
+VSHORT = {"population+thermal": "pop.+th", "population": "pop.", "flat+thermal": "flat+th", "flat": "flat"}
+
+
+def _pc(x) -> str:
+    return "–" if x is None else f"{100 * x:.0f}%"
+
+
+def _rng(x, d) -> str:
+    return "–" if not x else f"{x[2]:.{d}f} ({x[1]:.{d}f}–{x[3]:.{d}f})"
+
+
+def _orbit_tables(doc, ob: dict):
+    """The orbit fits of the detections not catalogued, and how such fits do
+    on the catalogued asteroids."""
+    os_ = ob["objects"]
+    doc.need(1.2)
+    doc.text(f"The fits ({len(os_)}" + (f"; {ob['unfitted']} more had no positions saved" if ob.get("unfitted") else "") + ")",
+             size=10.5, weight="bold", gap=0.03)
+    doc.text("Most likely NEOs first. χ²/ν: the fit's chi-square per degree of freedom (about 1 when it matches the "
+             "positions' errors); quality good: ≤3 on 5+ frames, fair: ≤10. Prior: the fit shown (pop.: population; +th: "
+             "with the thermal colour; *: the population prior can't place it, flat shown). Medians with 68% ranges. P(NEO): "
+             "perihelion below 1.3 AU, with the population prior and with the flat prior.", size=8, color=MUTE, gap=0.08)
+    if os_:
+        doc.table(("#", "verdict", "°/day", "fr.", "arc h", "χ²/ν", "quality", "prior", "a (AU)", "e", "i (°)",
+                   "from Sun (AU)", "P(NEO)", "flat"),
+                  [(o["id"], o["verdict"], f"{o['rate']:.3f}", o["n"], "–" if o.get("arc_h") is None else f"{o['arc_h']:.1f}",
+                    f"{o['chi2'] / max(o['dof'] or 1, 1):.1f}", o["quality"], VSHORT[o["variant"]] + ("*" if o["note"] else ""),
+                    _rng(o["a"], 2), _rng(o["e"], 2), _rng(o["i"], 1), _rng(o["r_helio"], 2), _pc(o["p_neo_pop"]),
+                    _pc(o["p_neo_flat"])) for o in os_],
+                  (3.4, 7.0, 4.4, 2.4, 3.6, 3.6, 4.8, 4.6, 12.4, 10.0, 12.6, 10.8, 4.8, 3.6), size=6.4)
+    else:
+        doc.text("None yet.")
+    doc.need(1.6)
+    doc.text("How well such fits work: the catalogued asteroids", size=10.5, weight="bold", gap=0.03)
+    doc.text("The same fits of the catalogued asteroids found, against their catalogued orbits (JPL's Small-Body Database): "
+             "median error of the median, and how often the catalogued value falls inside the 68% and 95% ranges (68% and 95% "
+             "if the ranges are right). False NEO: non-NEO asteroids given P(NEO) above 50%.", size=8, color=MUTE, gap=0.08)
+    val = [r for r in ob["validation"] if r["n"] >= MIN_VALIDATION]
+    few = [r["variant"] for r in ob["validation"] if r["n"] < MIN_VALIDATION]
+    if val:
+        doc.table(("prior", "asteroids", "a error (AU)", "a in 68/95%", "e error", "e in 68/95%", "i error (°)",
+                   "i in 68/95%", "false NEO"),
+                  [(r["variant"], r["n"], f"{r['a_err']:.2f}", f"{_pc(r['a_in68'])} / {_pc(r['a_in95'])}", f"{r['e_err']:.3f}",
+                    f"{_pc(r['e_in68'])} / {_pc(r['e_in95'])}", f"{r['i_err']:.2f}", f"{_pc(r['i_in68'])} / {_pc(r['i_in95'])}",
+                    _pc(r["false_neo"])) for r in val],
+                  (12, 6, 7, 9, 6, 9, 7, 9, 6), size=7.2)
+    if few:
+        doc.text(f"Not shown, fewer than {MIN_VALIDATION} catalogued asteroids with both the fit and a catalogued orbit yet: "
+                 + ", ".join(few) + ".", size=8, color=MUTE, gap=0.08)
+    if ob["r_helio"]:
+        doc.text("Distance from the Sun, with and without the thermal colour (catalogued asteroids with W4 measured):",
+                 size=8, color=MUTE, gap=0.05)
+        doc.table(("prior", "asteroids", "median error", "68% range width", "in 68% / 95%"),
+                  [(r["variant"], r["n"], _pc(r["err"]), _pc(r["width68"]), f"{_pc(r['in68'])} / {_pc(r['in95'])}")
+                   for r in ob["r_helio"]], (12, 7, 8, 9, 9), size=7.2)
+    if ob["quality"]:
+        doc.table(("fits", "number", "frames (median)", "χ²/ν (median)", "good", "fair", "poor", "with W4 colour"),
+                  [(k, q["n"], f"{q['n_obs_median']:.0f}", f"{q['red_chi2_median']:.2f}", q["good"], q["fair"], q["poor"],
+                    q["thermal"]) for k, q in ob["quality"].items()], (12, 6, 8, 8, 5, 5, 5, 8), size=7.2)
+    t = ob.get("thermal_cal")
+    if t:
+        doc.text(f"Thermal model check, {t['n']} catalogued asteroids with W4 measured: measured W3/W4 ratio over the "
+                 f"model's at their catalogued distance, median {t['median']:.2f} (68% of them {t['p16']:.2f}–{t['p84']:.2f}).",
+                 size=8, color=MUTE, gap=0.08)
+
+
 def _gallery(doc, objs, sheets, kinds=None):
     """Each detection not catalogued: a line about it, then its cutout sheet."""
     kinds = kinds or {}
@@ -285,6 +417,146 @@ def _gallery(doc, objs, sheets, kinds=None):
         doc.image(path, max_h=h)
 
 
+def _ranking(doc, out, db):
+    """How P(real) is worked out, with the saved model's numbers and coefficients."""
+    from . import rank
+    model = rank.load_model(out)
+    doc.new()
+    doc.text("How P(real) is worked out", size=12, weight="bold")
+    if not model:
+        doc.text("No ranking model yet (neowise rank OUT makes one).", color=MUTE)
+        return
+    doc.text(f"Model made {model.get('made', '?')}; retrained daily (neofind-rank.timer).", size=8.5, color=MUTE, gap=0.12)
+    for t in rank.describe(model, db):
+        doc.text(t, gap=0.1)
+    doc.need(1.6)
+    doc.text("The model's coefficients", size=10.5, weight="bold", gap=0.03)
+    doc.text("Per standard deviation of each measure, largest first; positive: more likely real. The measures are "
+             "correlated, so a coefficient is that measure's weight given all the others, not its effect alone.",
+             size=8, color=MUTE, gap=0.08)
+    doc.table(("measure", "what it is", "coefficient"),
+              [(k, lab, f"{c:+.2f}") for k, lab, c in rank.coefficients(model)], (10, 50, 8), size=7.5)
+
+
+def _neo_methods(doc, c: dict):
+    """digest2 against P(NEO): the numbers, and the uncatalogued detections either flags, both scores side by side."""
+    o, a = c["catalogued"]["orbit"], c["catalogued"]["all"]
+    doc.new()
+    doc.text("Near-Earth objects: the two methods side by side", size=12, weight="bold")
+    doc.text("The confirmed catalogued detections, NEAs by SkyBoT's class. AUC: the chance a random NEA outscores a "
+             "random other asteroid. Flagged: NEAs caught (of all), other asteroids flagged (weighted: the main belt "
+             "was scored as a sample).", size=8.5, color=MUTE, gap=0.08)
+
+    def pc(x, f=".0f"):
+        return "–" if x is None else f"{100 * x:{f}}%"
+    rows = [("P(NEO), population prior", f"{o['auc']['p_neo']:.3f}", "–",
+             f"≥ {c['p_low']:g}: {pc(o['p_low']['neo_frac'])} / {pc(o['p_low']['other_frac'], '.1f')};  "
+             f"≥ {c['p_high']:g}: {pc(o['p_high']['neo_frac'])} / {pc(o['p_high']['other_frac'], '.1f')}"),
+            ("P(NEO), flat prior", f"{o['auc']['p_neo_flat']:.3f}", "–", ""),
+            ("digest2, H from W3", f"{o['auc']['thermal']:.3f}", f"{a['auc']['thermal']:.3f}",
+             f"≥ {c['threshold']:g}: {pc(o['d2']['neo_frac'])} / {pc(o['d2']['other_frac'], '.1f')}"),
+            ("digest2, H from predicted V", f"{o['auc']['optical']:.3f}", f"{a['auc']['optical']:.3f}",
+             f"≥ {c['threshold']:g}: {pc(o['d2_optical']['neo_frac'])} / {pc(o['d2_optical']['other_frac'], '.1f')}")]
+    doc.table(("score", "AUC, both", "AUC, all", "flagged: NEAs / others"), rows, (27, 12, 12, 49), size=7.5)
+    u = c["uncatalogued"]
+    doc.text(f"The AUCs: on the {o['n']:,} with both scores, and on all {a['n']:,} digest2 scored.", size=8,
+             color=MUTE, gap=0.08)
+    doc.text("The uncatalogued detections, by verdict: D2 ≥ " + f"{c['threshold']:g}" + " and P(NEO) ≥ "
+             f"{c['p_high']:g}, where both are known.", size=8.5, color=MUTE, gap=0.08)
+    doc.table(("verdict", "scored", "D2 flags", "with P(NEO)", "both", "only D2", "only P(NEO)", "neither",
+               "rank corr."),
+              [(k, f"{e['n']:,}", f"{e['d2_flag']:,}", f"{e['with_p']:,}", e["both"], e["d2_only"], e["p_only"],
+                e["neither"], "–" if e.get("spearman") is None else f"{e['spearman']:.2f}")
+               for k, e in (("confirmed or likely", u["real"]), ("discarded", u["discarded"]),
+                            ("not reviewed", u["unreviewed"]))],
+              (17, 9, 9, 11, 7, 8, 10, 8, 9), size=7.5)
+    if c["uncatalogued_scored"] < c["uncatalogued_total"]:
+        doc.text(f"digest2 has scored {c['uncatalogued_scored']:,} of the {c['uncatalogued_total']:,} uncatalogued "
+                 "detections (neowise digest2 OUT scores the rest).", size=8, color=MUTE, gap=0.08)
+    f = c.get("flagged") or []
+    doc.need(1.5)
+    doc.text(f"Uncatalogued, confirmed or likely, flagged by either ({len(f)})", size=10.5, weight="bold", gap=0.03)
+    doc.text("Flagged by both first, then by P(NEO) only, then by digest2 only; last, those with no orbit fit, which "
+             "only digest2 scores. D2: digest2's NEO score (H from W3), MC: its Mars-crosser score; P(NEO) with the "
+             "population prior and flat; arc: first to last frame.", size=8, color=MUTE, gap=0.08)
+    doc.table(("#", "verdict", "image (UTC)", "RA", "Dec", "W3", "°/day", "arc (h)", "score", "P(real)", "D2",
+               "D2 MC", "P(NEO)", "P flat", "flagged by"),
+              [(x["id"], x["verdict"], _date(x["t_ref"]), f"{x['ra']:.4f}", f"{x['dec']:+.4f}",
+                "–" if x["mag"] is None else f"{x['mag']:.2f}", f"{x['rate']:.3f}",
+                "–" if x.get("arc_h") is None else f"{x['arc_h']:.1f}", f"{x['score']:.1f}",
+                "–" if x["p_real"] is None else f"{x['p_real']:.2f}", f"{x['d2']:.0f}", f"{x['d2_mc']:.0f}",
+                "–" if x["p_neo"] is None else f"{x['p_neo']:.3f}",
+                "–" if x["p_neo_flat"] is None else f"{x['p_neo_flat']:.3f}",
+                x["by"] if x["p_neo"] is not None else "D2, no orbit") for x in f],
+              (5, 8.5, 13.5, 8, 8, 5.5, 6, 5.5, 5.5, 6.5, 4.5, 5.5, 6.5, 6, 9.5), size=6.5)
+
+
+def _comets(doc, c: dict):
+    """The comets on the searched frames: those found, and the bright ones missed."""
+    def _as(x):  # what the catalogue match called it, when not the comet's own name
+        k = x["known_name"] or ""
+        return ("the comet" if x["name"] in k else k[:24]) if k else (x.get("status") or "–")
+    if not c.get("crossings"):
+        return
+    doc.new()
+    doc.text(f"Comets ({c['identified']} identified)", size=12, weight="bold")
+    doc.text(P.comets_text(c) + " A comet numbered as an asteroid too (107P = (4015) Wilson-Harrington, "
+             "362P = (457175) 2008 GO98) is matched under its asteroid name.", gap=0.1)
+    if c["found"]:
+        doc.text("Found: a detection along the comet's predicted track. Identified: within 10″ (or 3× the ephemeris "
+                 "error) at a rate within 25%; possible: within 60″ only. Offset: median over the frames; signal: the "
+                 "stack at the predicted track (score scale); verdict – : not reviewed yet.", size=8.5, color=MUTE, gap=0.1)
+        doc.text("Found", size=10, weight="bold", gap=0.04)
+        doc.table(("comet", "match", "#", "verdict", "image (UTC)", "°/day (det.)", "offset", "signal", "Δ (AU)",
+                   "catalogued as"),
+                  [(x["full"][:24], x["match"], x["cid"] or "–", x["verdict"] or "–", _date(x["mjd"]),
+                    f"{x['rate']:.3f} ({x['det_rate']:.3f})", f"{x['sep']:.1f}″",
+                    "–" if x["at_track"] is None else f"{x['at_track']:.0f}",
+                    "–" if x["dist_au"] is None else f"{x['dist_au']:.2f}", _as(x))
+                   for x in c["found"]],
+                  (20, 8, 6, 7.5, 15, 12, 6, 5.5, 6, 18), size=7)
+    if c["missed"]:
+        doc.text(f"Bright but not found (stacked signal at the predicted track ≥ {c['bright']:g})",
+                 size=10, weight="bold", gap=0.04)
+        doc.table(("comet", "image (UTC)", "°/day", "frames", "signal", "Δ (AU)", "V", "most likely why"),
+                  [(x["full"][:28], _date(x["mjd"]), f"{x['rate']:.3f}", x["frames"], f"{x['at_track']:.0f}",
+                    "–" if x["dist_au"] is None else f"{x['dist_au']:.2f}", "–" if x["v"] is None else f"{x['v']:.1f}",
+                    x["why"]) for x in c["missed"]],
+                  (25, 13, 6, 6, 6, 6, 5, 25), size=7)
+
+
+def _compute(doc, c: dict):
+    """What the search took: running time, worker time per stage, fetching, review."""
+    if not c or not c.get("visits"):
+        return
+    doc.new()
+    doc.text("What it took", size=12, weight="bold")
+    doc.text(P.compute_text(c), gap=0.1)
+    rows = [("Calendar time", f"{c['days']:.0f} days" if c.get("days") else "–"),
+            ("Campaign running", f"{c['active_h']:,.0f} h ({c['jobs']} searches at a time)"),
+            ("Searching, all steps", f"{c['worker_h']:,.0f} worker-h; median {c['median_visit_s'] / 60:.1f} min per visit, "
+                                     f"{c['per_frame_s']:.0f} s per frame")]
+    rows += [(f"  detector: {s['label']}", f"{s['h']:,.0f} h") for s in c["stages"]]
+    rows.append(("  W4 gate, orbits, sheets, start-up", f"{max(c['worker_h'] - c['detector_h'], 0):,.0f} h"))
+    f = c.get("fetch") or {}
+    if f.get("fetched"):
+        rows.append(("Fetching from IRSA (alongside)", f"{f['fetch_h']:,.0f} h for {f['fetched']:,} fetches; median "
+                                                       f"{f['median_fetch_s'] / 60:.1f} min; {f['irsa_requests']:,} requests, "
+                                                       f"{f['irsa_refused']:,} refused"))
+    hw = c["hardware"]
+    rows.append(("Hardware", f"{hw.get('cpu') or '–'} ({hw.get('threads')} threads); {hw.get('gpu') or 'no GPU'}"))
+    rows.append(("Review", f"{c['human_verdicts']:,} verdicts, {c['reviewers']} reviewer(s), ~{c['review_h']:,.0f} h; "
+                           f"{c['auto_confirmed']:,} confirmed automatically"))
+    doc.table(("", ""), rows, (40, 60), size=8)
+    doc.text("Worker time adds up each search's own time, so with searches running side by side it exceeds the running "
+             "time. A visit searched again after a fix counts once (its last search); the earliest visits were searched with "
+             "slower versions of the code. The detector's null calibration and loading: the detect step's wall time less "
+             f"the search's own stages, from the step's log timestamps for the {c.get('detect_from_logs', 0):,} visits "
+             "searched before the step was timed as a whole. The checks before the campaign (calibrating the null ratios "
+             f"across visits, injections), the daily ranking and these reports aren't counted. Review time: the gaps between one reviewer's verdicts, breaks "
+             f"over {c['review_gap_s'] // 60} min left out.", size=8, color=MUTE, gap=0.1)
+
+
 def write_report(out, path=None, include_likely: bool = True, db=None, data=None, lookup: bool = True) -> Path:
     """The report as a PDF at ``path`` (default ``OUT/report.pdf``)."""
     from matplotlib.backends.backend_pdf import PdfPages
@@ -297,7 +569,7 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
     path = Path(path) if path else out / "report.pdf"
     plt = P._plt()
     now = datetime.now().astimezone()
-    which = "confirmed and likely" if include_likely else "confirmed"
+    which = P.which(include_likely)
     with tempfile.TemporaryDirectory() as tmp, PdfPages(path) as pdf:
         info = pdf.infodict()
         info["Title"], info["Subject"] = "NEOfind W3+W4 campaign report", f"Campaign {out}"
@@ -321,7 +593,11 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
                  f"discarded in the blind review, and {rv.get('to review', 0):,} are still to review.")
         if st.get("projected_active_hours"):
             doc.text(f"About {st['remaining_visits']:,} visits are left near the ecliptic, roughly "
-                     f"{st['projected_active_hours']:,} more hours of searching at the present rate.", gap=0.16)
+                     f"{st['projected_active_hours']:,} more hours of searching at the present rate"
+                     + (f"; beyond the band, about {st['wide_projection']['remaining_visits']:,} visits "
+                        f"({st['wide_projection']['fraction_done']:.1%} done), roughly "
+                        f"{st['wide_projection']['projected_active_hours']:,} hours" if st.get("wide_projection") else "")
+                     + ".", gap=0.16)
         doc.text("Significant findings", size=12, weight="bold")
         for k, (head, txt) in enumerate(findings(d, st, include_likely), 1):
             doc.text(f"{k}. {head}", size=9.5, weight="bold", gap=0.02)
@@ -333,7 +609,9 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
                      key=lambda o: -(o.get("sigma") or 0))
         doc.new()
         doc.text(f"Detections not catalogued ({len(new)})", size=12, weight="bold")
-        doc.text("Confirmed or likely in the blind review, with no catalogued asteroid there; the most unusual motion first "
+        doc.text(("Confirmed, likely or not yet reviewed (verdict \"not reviewed\"; possibly false)" if include_likely == P.ALL
+                  else "Confirmed or likely in the blind review") +
+                 ", with no catalogued asteroid there; the most unusual motion first "
                  "(σ: distance from the catalogued main belt's motion). Arc: first to last frame the track was measured on; "
                  "fr.: frames. Near: a catalogued asteroid close by but too far to be the detection, with its SkyBoT "
                  "orbit class.",
@@ -348,7 +626,7 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
         if new:
             doc.table(("#", "verdict", "image (UTC)", "RA", "Dec", "W3", "°/day", "PA", "arc / span", "fr.",
                        "score", "σ", "near (catalogued; type)"),
-                      [(o["id"], o["verdict"], _date(o["t_ref"]), f"{o['ra']:.4f}", f"{o['dec']:+.4f}",
+                      [(o["id"], "not reviewed" if o.get("unreviewed") else o["verdict"], _date(o["t_ref"]), f"{o['ra']:.4f}", f"{o['dec']:+.4f}",
                         "–" if o["mag"] is None else f"{o['mag']:.2f}", f"{o['rate']:.3f}", f"{o['pa']:.0f}",
                         _arc(o.get("arc_arcsec"), o.get("span_hours")), o.get("n_frames") or "–", f"{o['score']:.1f}",
                         "–" if o.get("sigma") is None else f"{o['sigma']:.1f}", near(o)[:36])
@@ -363,7 +641,8 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
         doc.text("Sky map", size=12, weight="bold")
         doc.text(f"Where the {which} detections are on the sky (equatorial coordinates, Hammer projection, RA increasing "
                  "to the left), over the fields searched (grey squares); solid line: the ecliptic, dotted: the edge of "
-                 "the band near it. Filled: confirmed, rings: likely.", size=8.5, color=MUTE, gap=0.12)
+                 "the band near it. Filled: confirmed, rings: likely." + (" Not reviewed: catalogued ones filled, the others "
+                 "rings." if include_likely == P.ALL else ""), size=8.5, color=MUTE, gap=0.12)
         half = (A4[1] - 2 * MARGIN - 1.2) / 2
         for only in (False, True):
             png = write_skymap(out, Path(tmp) / f"skymap{int(only)}.png", only, include_likely)
@@ -371,10 +650,8 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
 
         # the plots
         for name in ORDER:
-            if name == "gallery":
-                _gallery(doc, d["gallery"], P.sheets(db, [o["id"] for o in d["gallery"]]),
-                         P.skybot_classes(db, [o["id"] for o in d["gallery"] if o.get("near")]))
-                continue
+            if name == "neo_methods" and not (d.get("neo_methods") or {}).get("catalogued"):
+                continue  # no digest2 scores yet (neowise digest2 OUT)
             png = Path(tmp) / f"{name}.png"
             try:
                 P.render(name, d, db, png)
@@ -385,6 +662,16 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
                 continue
             cap = CAPTIONS[name].format(min_frames=d["completeness"]["min_frames"],
                                         snr_floor=d["completeness"]["snr_floor"])
+            if name in V.NAMES and (d.get("value_headlines") or {}).get(name):
+                cap += " " + d["value_headlines"][name]
+            if name == "neo_methods":
+                from . import digest2
+                cap += " " + digest2.compare_text(d["neo_methods"])
+            if name == "single_frame" and d.get("single_frame"):
+                cap += " " + P.single_frame_text(d["single_frame"])
+            if include_likely == P.ALL:
+                cap = (cap.replace("confirmed and likely", which).replace("confirmed or likely", which.replace(" and ", " or "))
+                       + " Includes the detections not reviewed yet: catalogued ones drawn as confirmed, the others as likely.")
             img = plt.imread(str(png))
             full = A4[1] - 2 * MARGIN - 0.9  # the page less a title and caption
             h = min((A4[0] - 2 * MARGIN) * img.shape[0] / img.shape[1], full)
@@ -396,6 +683,10 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
             doc.text(TITLES[name], size=12, weight="bold")
             doc.text(cap, size=8.5, color=MUTE, gap=0.12)
             doc.image(png, max_h=min(full, doc.y - MARGIN))
+            if name == "orbits":
+                _orbit_tables(doc, d["orbits"])
+            if name == "neo_methods":
+                _neo_methods(doc, d["neo_methods"])
 
         # seen before discovery
         dl = d.get("discovery") or {}
@@ -414,11 +705,15 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
                        for o in dl["objects"]],
                       (4, 15, 12, 8.4, 8.4, 6.6, 8.6, 15), size=7)
 
+        _comets(doc, d.get("comets") or {})
+        _compute(doc, d.get("compute") or {})
+
         doc.new()
         doc.text("How the results were made", size=12, weight="bold")
         for t in ("The campaign searches WISE's 2010 W3 (12 µm) single-exposure frames of each visit for moving objects with a "
                   "matched filter along trial tracks, W3 and W4 (22 µm) together, with W4 as a check on each track "
                   "where W4 frames exist.",
+                  *TRACK_SCORE,
                   "Every detection gets a blind review (confirm, likely, or discard) from its cutout sheet, before its "
                   "catalogue match is shown. Catalogued asteroids come from SkyBoT, their positions shifted from the Earth "
                   "to the spacecraft.",
@@ -428,5 +723,11 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
                   "Making this report sends nothing to the Minor Planet Center; submissions are made separately "
                   "(the review page's Export for MPC)."):
             doc.text(t, gap=0.1)
+
+        _ranking(doc, out, db)
+
+        # last: the cutout sheets of the detections not catalogued
+        _gallery(doc, d["gallery"], P.sheets(db, [o["id"] for o in d["gallery"]]),
+                 P.skybot_classes(db, [o["id"] for o in d["gallery"] if o.get("near")]))
         doc.close()
     return path

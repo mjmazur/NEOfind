@@ -152,3 +152,26 @@ def test_skybot_retries_without_comets(monkeypatch):
     monkeypatch.setattr(known, "http_get", fake_get)
     assert known.skybot_cone(55226.7, 42.5, 16.3, 0.4) == []
     assert len(calls) == 2 and "objFilter=110" in calls[1]
+
+
+def test_skybot_asks_again_when_it_crashes(monkeypatch):
+    from neowise import known
+    calls = []
+
+    def fake_get(url, timeout=0):
+        calls.append(url)
+        if len(calls) < 3:  # SkyBoT's random crash, twice
+            return (b"# Flag: -1\n# Ticket: 2\nSkyBoT asteroid conesearch -> numIntAstromJ2000_para[1]: "
+                    b"computeEphemeris: Program received signal SIGBUS")
+        return b"# Flag: 0\n"
+    monkeypatch.setattr(known, "http_get", fake_get)
+    monkeypatch.setattr(known, "SKYBOT_RETRY_S", 0.0)
+    assert known.skybot_cone(55300.0, 42.5, 16.3, 0.4) == []
+    assert len(calls) == 3 and all("objFilter=111" in c for c in calls)  # comets kept
+
+    calls.clear()
+    monkeypatch.setattr(known, "http_get", lambda url, timeout=0: calls.append(url) or
+                        b"# Flag: -1\nSkyBoT asteroid conesearch -> Program received signal SIGBUS")
+    with pytest.raises(RuntimeError, match="SIGBUS"):
+        known.skybot_cone(55300.0, 42.5, 16.3, 0.4)
+    assert len(calls) == known.SKYBOT_TRIES

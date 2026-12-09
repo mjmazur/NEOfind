@@ -5,7 +5,8 @@ Hammer-Aitoff, equatorial, RA 180 deg in the middle and increasing to the
 left, as on the sky. Each detection with a verdict of confirmed (and, if
 asked, likely) is a dot at its position at the visit's reference time:
 orange when no catalogued asteroid is there, blue when one is; likely ones
-are rings. Grey: the fields searched so far. The ecliptic and the edges
+are rings. Over ``heat.HEAT_MIN`` confirmed catalogued ones are a viridis
+heatmap (2 x 2 deg cells) with the others on top. Grey: the fields searched so far. The ecliptic and the edges
 of the campaign's band are drawn for orientation.
 """
 
@@ -21,16 +22,22 @@ COLORS = {"catalogued": "#2a78d6", "not catalogued": "#eb6834"}
 SEARCHED = "#d6d4cc"
 
 
-def points(db, uncatalogued_only=False, include_likely=True) -> dict:
+def points(db, uncatalogued_only=False, include_likely=True, reviewer=None) -> dict:
     """The map's data: the objects (confirmed, and likely), the fields
-    searched and the band's half-width in ecliptic latitude."""
-    verdicts = ("confirmed", "likely") if include_likely else ("confirmed",)
-    q = (f"SELECT id, ra, dec, verdict, status, known_name, near, rate, t_ref, mag FROM candidates "
-         f"WHERE verdict IN ({','.join('?' * len(verdicts))})")
+    searched and the band's half-width in ecliptic latitude. ``reviewer``:
+    only the objects they judged."""
+    from .plots import chosen
+    cond, verdicts, vcols = chosen(include_likely)
+    q = (f"SELECT id, ra, dec, {vcols}, status, known_name, near, rate, t_ref, mag FROM candidates "
+         f"WHERE {cond}")
     if uncatalogued_only:
         q += " AND COALESCE(status, '') != 'known'"
+    args = tuple(verdicts)
+    if reviewer:
+        q += " AND id IN (SELECT cid FROM reviews WHERE reviewer=?)"
+        args += (reviewer,)
     objects = []
-    for r in db.execute(q + " ORDER BY id", verdicts).fetchall():
+    for r in db.execute(q + " ORDER BY id", args).fetchall():
         o = dict(r)
         o["catalogue"] = "catalogued" if o["status"] == "known" else "not catalogued"
         objects.append(o)
@@ -79,14 +86,23 @@ def plot(data: dict, path, title: str = "") -> Path:
         for k, (xs, ys) in enumerate(zip(np.split(x, cut), np.split(y, cut))):
             ax.plot(xs, ys, style, color="#52514e", lw=1.0 if beta == 0 else 0.8, zorder=2,
                     label=("ecliptic" if beta == 0 else f"ecliptic latitude ±{data['lat_max']:g}°") if k == 0 and beta >= 0 else None)
+    from .heat import VIRIDIS, crowded, halo, heat
+    cc = [o for o in data["objects"] if o["catalogue"] == "catalogued" and o["verdict"] == "confirmed"]
+    if crowded(len(cc)):  # a heatmap, 2 x 2 deg cells; the rest on top as points
+        heat(ax, _lon([o["ra"] for o in cc]), np.radians([o["dec"] for o in cc]), VIRIDIS,
+             np.radians(np.arange(-180, 181, 2)), np.radians(np.arange(-90, 91, 2)), zorder=3,
+             label=f"{'catalogued, confirmed or not reviewed' if any(o.get('unreviewed') for o in cc) else 'confirmed, catalogued'} ({len(cc)})")
     for cat, color in COLORS.items():
         for verdict, filled in (("confirmed", True), ("likely", False)):
             sel = [o for o in data["objects"] if o["catalogue"] == cat and o["verdict"] == verdict]
-            if not sel:
+            if not sel or (crowded(len(cc)) and cat == "catalogued" and filled):
                 continue
-            ax.scatter(_lon([o["ra"] for o in sel]), np.radians([o["dec"] for o in sel]), s=26 if filled else 30,
+            new = cat == "not catalogued"  # many, so small: a big mark hides its neighbours
+            ax.scatter(_lon([o["ra"] for o in sel]), np.radians([o["dec"] for o in sel]),
+                       s=(8 if filled else 8) if new else (26 if filled else 30),
                        facecolors=color if filled else "none", edgecolors="white" if filled else color,
-                       linewidths=0.8 if filled else 1.4, zorder=4 if cat == "not catalogued" else 3,
+                       linewidths=(0.3 if filled else 0.7) if new else (0.8 if filled else 1.4),
+                       zorder=4 if new else 3, path_effects=None if filled else halo(1.3 if new else 2.6),
                        label=f"{verdict}, {cat} ({len(sel)})")
     ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.2), ncol=3, fontsize=8, frameon=False)
     if title:
@@ -103,7 +119,8 @@ def write_skymap(out, path=None, uncatalogued_only=False, include_likely=True) -
     db = C.connect(out)
     C.fill_known_names(db)
     data = points(db, uncatalogued_only, include_likely)
-    what = ("confirmed and likely" if include_likely else "confirmed") + (", not catalogued" if uncatalogued_only else "")
+    from .plots import which
+    what = which(include_likely) + (", not catalogued" if uncatalogued_only else "")
     path = path or Path(out) / ("skymap_uncatalogued.png" if uncatalogued_only else "skymap.png")
     n = len(data["objects"])
     return plot(data, path, title=f"NEOfind: {n} asteroid detection{'s' * (n != 1)}, {what}; "

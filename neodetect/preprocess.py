@@ -47,6 +47,7 @@ from scipy.ndimage import correlate1d
 from .io import robust_sigma
 from .psf import centered_kernel, separable_correlate
 from .register import Registered
+from .xp import host, module, of, to
 
 MIN_TEMPLATE_FRAMES = 2  # other frames required to form a pixel's template
 OUTLIER_NSIG = 4.0
@@ -81,24 +82,25 @@ class Preprocessed:
             return np.where(self.phi[k] > 0, self.psi[k] / np.sqrt(self.phi[k]), 0.0)
 
 
-def _template(reg: Registered):
-    n = reg.n
+def _template(data, var, valid):
+    xp, _ = of(data, var, valid)
+    n = data.shape[0]
     with np.errstate(divide="ignore"):
-        w0 = np.where(reg.valid & (reg.var > 0), 1.0 / np.maximum(reg.var, 1e-30), 0.0
+        w0 = xp.where(valid & (var > 0), 1.0 / xp.maximum(var, 1e-30), 0.0
                       ).astype(np.float32)
-    masked = np.where(reg.valid, reg.data, np.nan)
+    masked = xp.where(valid, data, np.nan)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        med = np.nanmedian(masked, axis=0)
+        med = xp.nanmedian(masked, axis=0)
     del masked
-    med = np.nan_to_num(med)
-    use = reg.valid.copy()
+    med = xp.nan_to_num(med)
+    use = valid.copy()
     for k in range(n):
-        tol = OUTLIER_NSIG * np.sqrt(reg.var[k] + (OUTLIER_FRAC * med) ** 2)
-        use[k] &= np.abs(reg.data[k] - med) <= tol
-    uw = np.where(use, w0, 0.0).astype(np.float32)
+        tol = OUTLIER_NSIG * xp.sqrt(var[k] + (OUTLIER_FRAC * med) ** 2)
+        use[k] &= xp.abs(data[k] - med) <= tol
+    uw = xp.where(use, w0, 0.0).astype(np.float32)
     W = uw.sum(axis=0)
-    S = (uw * reg.data).sum(axis=0)
+    S = (uw * data).sum(axis=0)
     cnt = use.sum(axis=0)
     return uw, W, S, cnt
 
@@ -123,42 +125,48 @@ def local_sigma(z: np.ndarray, usable: np.ndarray, size: int) -> np.ndarray:
     bright asteroid or its imprints in the other frames' templates must not
     deflate its own weights, while extended structure (scattered-light
     streaks) must count. 1 where under a third of a window counts."""
-    from scipy.ndimage import label, maximum_filter, uniform_filter
-    lab, n = label(np.abs(z) > LOCAL_NOISE_SOURCE)
-    strong = np.zeros(z.shape, bool)
+    xp, ndi = of(z, usable)
+    lab, n = ndi.label(xp.abs(z) > LOCAL_NOISE_SOURCE)
+    strong = xp.zeros(z.shape, bool)
     if n:
-        compact = np.bincount(lab.ravel()) <= LOCAL_NOISE_COMPACT_PX
+        compact = xp.bincount(lab.ravel()) <= LOCAL_NOISE_COMPACT_PX
         compact[0] = False
-        strong = maximum_filter(compact[lab], size=7)
+        strong = ndi.maximum_filter(compact[lab], size=7)
     use = usable & ~strong
-    a = np.where(use, np.minimum(np.abs(z), LOCAL_NOISE_CLIP), 0.0).astype(np.float32)
-    num = uniform_filter(a, size, mode="constant")
-    den = uniform_filter(use.astype(np.float32), size, mode="constant")
+    a = xp.where(use, xp.minimum(xp.abs(z), LOCAL_NOISE_CLIP), 0.0).astype(np.float32)
+    # SciPy sums float32 in double and rounds to float32; CuPy sums in the
+    # input's type, so on the GPU: double in, float32 out (the same values).
+    acc = np.float32 if xp is np else np.float64
+    num = ndi.uniform_filter(a.astype(acc), size, mode="constant").astype(np.float32)
+    den = ndi.uniform_filter(use.astype(acc), size, mode="constant").astype(np.float32)
     with np.errstate(divide="ignore", invalid="ignore"):
-        m = np.where(den > 1.0 / 3.0, num / den, _M_GRID[np.searchsorted(_S_GRID, 1.0)])
-    return np.interp(m, _M_GRID, _S_GRID).astype(np.float32)
+        m = xp.where(den > 1.0 / 3.0, num / den, float(_M_GRID[np.searchsorted(_S_GRID, 1.0)]))
+    return xp.interp(m, to(xp, _M_GRID), to(xp, _S_GRID)).astype(np.float32)
 
 
-def preprocess(reg: Registered, log=None, local_noise_px: int = 31) -> Preprocessed:
+def preprocess(reg: Registered, log=None, local_noise_px: int = 31, gpu: bool = False) -> Preprocessed:
+    """``gpu``: on the GPU (CuPy, ``xp``), the result in NumPy arrays all the same."""
     log = log or (lambda *a: None)
+    xp, _ = module(gpu)
     n = reg.n
-    uw, W, S, cnt = _template(reg)
+    data, var, valid = to(xp, reg.data), to(xp, reg.var), to(xp, reg.valid)
+    uw, W, S, cnt = _template(data, var, valid)
     with np.errstate(divide="ignore", invalid="ignore"):
-        template_all = np.where(W > 0, S / W, 0.0).astype(np.float32)
+        template_all = xp.where(W > 0, S / W, 0.0).astype(np.float32)
 
-    resid = np.zeros_like(reg.data)
-    base_var = np.zeros_like(reg.data)
-    ok = np.zeros(reg.data.shape, bool)
-    tmpl_k = np.zeros_like(reg.data)
+    resid = xp.zeros_like(data)
+    base_var = xp.zeros_like(data)
+    ok = xp.zeros(data.shape, bool)
+    tmpl_k = xp.zeros_like(data)
     for k in range(n):
         Wk = W - uw[k]
         cnt_k = cnt - (uw[k] > 0)
-        good = reg.valid[k] & (Wk > 0) & (cnt_k >= MIN_TEMPLATE_FRAMES)
+        good = valid[k] & (Wk > 0) & (cnt_k >= MIN_TEMPLATE_FRAMES)
         with np.errstate(divide="ignore", invalid="ignore"):
-            T = np.where(good, (S - uw[k] * reg.data[k]) / Wk, 0.0)
-            vt = np.where(good, 1.0 / Wk, 0.0)
-        resid[k] = np.where(good, reg.data[k] - T, 0.0)
-        base_var[k] = np.where(good, reg.var[k] + vt, 0.0)
+            T = xp.where(good, (S - uw[k] * data[k]) / Wk, 0.0)
+            vt = xp.where(good, 1.0 / Wk, 0.0)
+        resid[k] = xp.where(good, data[k] - T, 0.0)
+        base_var[k] = xp.where(good, var[k] + vt, 0.0)
         tmpl_k[k] = T
         ok[k] = good
     del uw
@@ -166,38 +174,38 @@ def preprocess(reg: Registered, log=None, local_noise_px: int = 31) -> Preproces
     # --- noise model ---------------------------------------------------------
     alpha = np.ones(n)
     for k in range(n):
-        sel = ok[k] & (np.abs(tmpl_k[k]) < 2.0 * np.sqrt(np.maximum(base_var[k], 1e-30)))
+        sel = ok[k] & (xp.abs(tmpl_k[k]) < 2.0 * xp.sqrt(xp.maximum(base_var[k], 1e-30)))
         if sel.sum() > 1000:
-            z = resid[k][sel] / np.sqrt(base_var[k][sel])
+            z = resid[k][sel] / xp.sqrt(base_var[k][sel])
             alpha[k] = robust_sigma(z[:: max(1, z.size // 500000)]) ** 2
     beta = _fit_star_term(resid, base_var, tmpl_k, ok, alpha)
     log(f"noise model: alpha = {np.round(alpha, 3).tolist()}, beta = {beta:.2e}")
 
-    weight = np.zeros_like(reg.data)
+    weight = xp.zeros_like(data)
     for k in range(n):
         v = alpha[k] * base_var[k] + beta * tmpl_k[k] ** 2
-        weight[k] = np.where(ok[k] & (v > 0), 1.0 / np.maximum(v, 1e-30), 0.0)
+        weight[k] = xp.where(ok[k] & (v > 0), 1.0 / xp.maximum(v, 1e-30), 0.0)
         resid[k][~ok[k]] = 0.0
     del base_var, tmpl_k
 
     # --- likelihood maps + calibration ---------------------------------------
-    psi = np.zeros_like(reg.data)
-    phi = np.zeros_like(reg.data)
+    psi = xp.zeros_like(data)
+    phi = xp.zeros_like(data)
     calib = np.ones(n)
     n_noisy = []
-    star_free = np.abs(template_all) < 3.0 * np.sqrt(np.median(1.0 / np.maximum(
-        weight[weight > 0][:: 97], 1e-30)))
+    star_free = xp.abs(template_all) < 3.0 * float(xp.sqrt(xp.median(1.0 / xp.maximum(
+        weight[weight > 0][:: 97], 1e-30))))
     for k in range(n):
         kern = centered_kernel(reg.psf_sigma_px[k])
         p = separable_correlate(weight[k] * resid[k], kern)
         f = separable_correlate(weight[k], kern ** 2)
         cov = separable_correlate(ok[k].astype(np.float32), kern ** 2) / float((kern ** 2).sum()) ** 2
         usable = (cov >= MIN_PSF_COVERAGE) & (f > 0)
-        p = np.where(usable, p, 0.0)
-        f = np.where(usable, f, 0.0)
+        p = xp.where(usable, p, 0.0)
+        f = xp.where(usable, f, 0.0)
         sel = usable & star_free
         if sel.sum() > 1000:
-            z = p[sel] / np.sqrt(f[sel])
+            z = p[sel] / xp.sqrt(f[sel])
             calib[k] = robust_sigma(z[:: max(1, z.size // 500000)])
         c2 = calib[k] ** 2
         weight[k] /= c2
@@ -205,21 +213,21 @@ def preprocess(reg: Registered, log=None, local_noise_px: int = 31) -> Preproces
         phi[k] = f / c2
         if local_noise_px:
             with np.errstate(divide="ignore", invalid="ignore"):
-                z = np.where(usable, psi[k] / np.sqrt(np.where(usable, phi[k], 1.0)), 0.0)
+                z = xp.where(usable, psi[k] / xp.sqrt(xp.where(usable, phi[k], 1.0)), 0.0)
             s = local_sigma(z, usable, local_noise_px)
             noisy = s > LOCAL_NOISE_MIN
-            n_noisy.append(round(float(np.mean(noisy[usable])) if usable.any() else 0.0, 4))
+            n_noisy.append(round(float(xp.mean(noisy[usable])) if usable.any() else 0.0, 4))
             if noisy.any():
-                weight[k] /= np.where(noisy, s * s, 1.0)
-                psi[k] = np.where(usable, separable_correlate(weight[k] * resid[k], kern), 0.0)
-                phi[k] = np.where(usable, separable_correlate(weight[k], kern ** 2), 0.0)
+                weight[k] /= xp.where(noisy, s * s, 1.0)
+                psi[k] = xp.where(usable, separable_correlate(weight[k] * resid[k], kern), 0.0)
+                phi[k] = xp.where(usable, separable_correlate(weight[k], kern ** 2), 0.0)
     log(f"SNR calibration c_k = {np.round(calib, 3).tolist()}")
     if local_noise_px:
         log(f"local noise: fraction of each frame deflated = {n_noisy}")
 
-    return Preprocessed(resid=resid, weight=weight.astype(np.float32),
-                        psi=psi.astype(np.float32), phi=phi.astype(np.float32),
-                        template=template_all, coverage=reg.valid.sum(axis=0),
+    return Preprocessed(resid=host(resid), weight=host(weight.astype(np.float32)),
+                        psi=host(psi.astype(np.float32)), phi=host(phi.astype(np.float32)),
+                        template=host(template_all), coverage=reg.valid.sum(axis=0),
                         alpha=alpha, beta=beta, calib=calib,
                         psf_sigma_px=reg.psf_sigma_px, times=reg.times)
 

@@ -38,18 +38,31 @@ def companion_dir(source, band: str) -> Optional[Path]:
 def forced_scores(companion, detections: List[dict], cfg=None) -> List[Optional[float]]:
     """Track score of each detection's path in the companion visit (same
     exposures: frame times must match), on the frames the detection used."""
+    return [None if p is None else p["score"] for p in forced_photometry(companion, detections, cfg)]
+
+
+def forced_photometry(companion, detections: List[dict], cfg=None) -> List[Optional[dict]]:
+    """Along each detection's path in the companion visit (same exposures:
+    frame times must match), on the frames the detection used: the track
+    ``score``, and the band's own total ``flux`` / ``flux_err`` (native DN,
+    aperture-corrected as the detector does), ``mag`` (Vega, from the
+    frames' zero point), ``apcorr``, ``magzp`` and per-frame ``frame_flux``
+    / ``frame_flux_err`` (None off the frame). None when times differ."""
     from .detector import DetectorConfig
     from .evaluate import truth_track
-    from .io import load_sequence
+    from .io import default_aperture_correction, default_aperture_ee, load_sequence
+    from .photometry import aperture_correction
     from .preprocess import preprocess
     from .register import register
     from .trackfit import TrackEvaluator
+    import math
     cfg = cfg or DetectorConfig()
     seq = load_sequence(str(companion))
     reg = register(seq, second_pass=cfg.sharp_second_pass, streaks=cfg.mask_streaks)
     pre = preprocess(reg, local_noise_px=cfg.local_noise_px)
     ev = TrackEvaluator(pre, clip=cfg.clip_sigma, frac_tol=cfg.frac_tol, min_frames=2)
     t_ref = 0.5 * (pre.times[0] + pre.times[-1])
+    apc = None
     out = []
     for d in detections:
         fr = d["frames"]
@@ -60,7 +73,26 @@ def forced_scores(companion, detections: List[dict], cfg=None) -> List[Optional[
                          "mjd": f["mjd"]} for f in fr]}
         tr = truth_track(a, reg, t_ref)
         sc = ev.score(tr, used=np.array([f["used"] for f in fr])) if tr is not None else None
-        out.append(None if sc is None else float(sc.score))
+        if sc is None:
+            out.append(None)
+            continue
+        if apc is None:
+            apc = 1.0
+            if cfg.aperture_correction:
+                apc = aperture_correction(pre.template, pre.coverage >= min(3, reg.n),
+                                          float(np.median(pre.psf_sigma_px)), default_aperture_ee(seq.frames[0]),
+                                          fallback=default_aperture_correction(seq.frames[0]))["apcorr"]
+        d_used = float(sc.den[sc.used].sum())
+        flux = sc.flux * apc
+        ff, fe = sc.frame_flux * apc, sc.frame_flux_err * apc
+        out.append({"score": float(sc.score), "flux": float(flux),
+                    "flux_err": float(apc / math.sqrt(d_used)) if d_used > 0 else None,
+                    "mag": (float(reg.magzp - 2.5 * math.log10(flux))
+                            if reg.magzp is not None and flux > 0 else None),
+                    "apcorr": float(apc), "magzp": reg.magzp, "band": seq.frames[0].band,
+                    "n_frames": int(sc.used.sum()),
+                    "frame_flux": [None if not np.isfinite(x) else float(x) for x in ff],
+                    "frame_flux_err": [None if not np.isfinite(x) else float(x) for x in fe]})
     return out
 
 

@@ -455,24 +455,26 @@ def detect(seq: Sequence, cfg: DetectorConfig = None, log=None) -> DetectionResu
                           detect_threshold=t[2])
     if cfg.skip_crowded is None:
         cfg = replace(cfg, skip_crowded=bool(seq.frames) and default_skip_crowded(seq.frames[0]))
+    from .xp import use_gpu
+    gpu = use_gpu(cfg.backend)  # registration and preprocessing where the stack runs
     timing = {}
     t = time.time()
     reg = register(seq, ref=cfg.ref_frame, region=cfg.region,
-                   second_pass=cfg.sharp_second_pass, streaks=cfg.mask_streaks)
+                   second_pass=cfg.sharp_second_pass, streaks=cfg.mask_streaks, gpu=gpu)
     timing["register_s"] = time.time() - t
     log(f"registered {reg.n} frames onto a {reg.shape[1]}x{reg.shape[0]} grid "
         f"({timing['register_s']:.1f}s), outlier px masked per frame: {reg.n_outlier_px}")
 
     t = time.time()
-    pre = preprocess(reg, log=log, local_noise_px=cfg.local_noise_px)
+    pre = preprocess(reg, log=log, local_noise_px=cfg.local_noise_px, gpu=gpu)
     pre_band = pre  # this band alone: photometry
     companions, stats_joint = [], None
     comp = attach_companion(seq, cfg, log)
     if comp is not None:
         cseq, c = comp
         reg_c = register(cseq, ref=cfg.ref_frame, region=cfg.region, second_pass=cfg.sharp_second_pass,
-                         streaks=cfg.mask_streaks, grid=reg.wcs)
-        pre_c = preprocess(reg_c, local_noise_px=cfg.local_noise_px)
+                         streaks=cfg.mask_streaks, grid=reg.wcs, gpu=gpu)
+        pre_c = preprocess(reg_c, local_noise_px=cfg.local_noise_px, gpu=gpu)
         pre = replace(pre, psi=pre.psi + c * pre_c.psi, phi=pre.phi + c * c * pre_c.phi)
         companions = [(pre_c, c)]
         stats_joint = {"band": f"W{cseq.frames[0].band}", "ratio": c}
@@ -656,6 +658,15 @@ def detect(seq: Sequence, cfg: DetectorConfig = None, log=None) -> DetectionResu
         final, cfg.threads)
     final = [r for r in final if r.score >= cfg.report_threshold]
     final.sort(key=lambda r: -r.score)
+    # The re-fit can bring two tracks that were apart onto one path (a
+    # bright asteroid as two detections 0.4" apart on the same frames):
+    # keep the stronger.
+    kept: List[TrackScore] = []
+    for r in final:
+        if not any(same_track(f.track, r.track, times[r.used | f.used]) for f in kept):
+            kept.append(r)
+    stats["n_merged_after_refit"] = len(final) - len(kept)
+    final = kept
     timing["refine_s"] = time.time() - t
     log(f"triage + refine: {len(seeds)} seeds -> {len(chosen)} refined -> "
         f"{len(final)} candidates >= {cfg.report_threshold} "

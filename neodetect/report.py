@@ -2,8 +2,10 @@
 cutouts of each detection for visual vetting.
 
 **ADES** (Astrometry Data Exchange Standard, the MPC's submission format;
-PSV serialization, version 2017). One row per frame a detection uses, at
-the track's fitted position at that frame's mid-exposure time. For WISE the
+PSV serialization, version 2017). By default one row per frame a detection
+uses, at the track's fitted position at that frame's mid-exposure time;
+``positions="measured"`` (the campaign's MPC export) reports the positions
+measured on each frame instead (``ades_rows``). For WISE the
 station is C51 and each row carries the spacecraft's geocentric position
 from the frame header (``ERTH2SC[XYZ]``, AU -> km, ``sys=ICRF_KM``,
 ``ctr=399``), as ADES requires for space-based observations; elsewhere the
@@ -31,6 +33,16 @@ from astropy.time import Time
 
 AU_KM = 149597870.7
 ASTROM_FLOOR_ARCSEC = 0.25
+# positions="measured" (README, "Astrometry checked against JPL Horizons"):
+MIN_MEASURED = 3  # measured positions a detection needs to report them
+# a measured position's actual error: hypot(scale x its fitted error, floor),
+# on 1067 frames of 146 numbered asteroids (normalized residuals: 1.01)
+MEASURED_SIG_SCALE = 1.23
+MEASURED_FLOOR_ARCSEC = 0.38
+TRACK_FALLBACK_N = 3  # track positions reported when too few were measured
+# arcsec, per axis: 3 positions at this error claim their mean to 1.0/sqrt(3)
+# = 0.58", the track's measured mean error (rms over 300 asteroids)
+TRACK_FALLBACK_RMS = 1.0
 PHOT_FLOOR_MAG = 0.03  # calibration floor (injected asteroids in real frames: 0.04 rms)
 ADES_FIELDS = ["permID", "provID", "trkSub", "mode", "stn", "sys", "ctr", "pos1", "pos2", "pos3",
                "obsTime", "ra", "dec", "rmsRA", "rmsDec", "astCat", "mag", "rmsMag", "band",
@@ -61,9 +73,22 @@ def _designation(d: dict):
 
 
 def ades_rows(doc: dict, headers: List, station: Optional[str] = None,
-              fwhm_arcsec: Optional[float] = None, detected_only: bool = True) -> List[dict]:
-    """One dict per (detection, used frame); ``headers`` are the frames'
-    FITS headers in the detection's frame order."""
+              fwhm_arcsec: Optional[float] = None, detected_only: bool = True,
+              positions: str = "track") -> List[dict]:
+    """One dict per (detection, reported frame); ``headers`` are the frames'
+    FITS headers in the detection's frame order.
+
+    ``positions`` "track": every used frame at the fitted track's position
+    (the default; ``neodetect review --ades``). "measured" (the campaign's
+    MPC export): the positions measured on each frame (the detection's
+    ``astrometry``, from ``neowise.orbit.measure``) where it has at least
+    ``MIN_MEASURED``, with their own errors calibrated against JPL Horizons
+    (``MEASURED_SIG_SCALE``, ``MEASURED_FLOOR_ARCSEC``);
+    otherwise ``TRACK_FALLBACK_N`` track positions spread over the arc with
+    ``TRACK_FALLBACK_RMS``. Track positions all lie on one fitted path, so
+    their errors are shared: reported for every frame, each with its own
+    small error, they would weigh in an orbit fit as many independent
+    measurements. Each row's ``_positions`` says which it is."""
     t_ref = doc["stats"]["t_ref_mjd"]
     scale = doc["stats"]["pixel_scale_arcsec"]
     rows = []
@@ -71,38 +96,60 @@ def ades_rows(doc: dict, headers: List, station: Optional[str] = None,
         if detected_only and not d["detected"]:
             continue
         perm, prov = _designation(d)
-        for f in d["frames"]:
-            if not f["used"]:
-                continue
+        meas = [o for o in d.get("astrometry") or [] if o.get("frame") is not None]
+        if positions == "measured" and len(meas) >= MIN_MEASURED:
+            by_frame = {f["frame"]: f for f in d["frames"]}
+            for o in sorted(meas, key=lambda o: o["mjd"]):
+                rms = math.hypot(MEASURED_SIG_SCALE * float(o["sig"]), MEASURED_FLOOR_ARCSEC)
+                rows.append(_row(d, by_frame.get(o["frame"], {}), headers[o["frame"]], o["mjd"], o["ra"], o["dec"],
+                                 rms, perm, prov, _trksub(i, t_ref), station, fwhm_arcsec, scale, "measured"))
+            continue
+        used = [f for f in d["frames"] if f["used"]]
+        if positions == "measured":
+            used = _spread(used, TRACK_FALLBACK_N)
+        for f in used:
             h = headers[f["frame"]]
-            wise = _is_wise(h)
-            stn = station or ("C51" if wise else str(h.get("MPCCODE", "") or "XXX"))
-            fw = fwhm_arcsec or (6.1 if wise else 2.0 * scale)
-            sig_psf = fw / 2.3548
+            fw = fwhm_arcsec or (6.1 if _is_wise(h) else 2.0 * scale)
             z = max(float(f["z"] or 0.0), 3.0)
-            rms = math.hypot(math.sqrt(2.0) * sig_psf / z, ASTROM_FLOOR_ARCSEC)
-            row = {
-                "permID": perm, "provID": prov, "trkSub": _trksub(i, t_ref), "mode": "CCD",
-                "stn": stn, "sys": "", "ctr": "", "pos1": "", "pos2": "", "pos3": "",
-                "obsTime": Time(f["mjd"], format="mjd", scale="utc").isot[:23] + "Z",
-                "ra": f"{f['ra_deg']:.6f}", "dec": f"{f['dec_deg']:+.6f}",
-                "rmsRA": f"{rms:.3f}", "rmsDec": f"{rms:.3f}",
-                "astCat": "2MASS" if wise else "Gaia2", "mag": "", "rmsMag": "", "band": "",
-                "photCat": "", "notes": "", "remarks": "",
-            }
-            if wise and "ERTH2SCX" in h:
-                row.update(sys="ICRF_KM", ctr="399",
-                           **{f"pos{j + 1}": f"{float(h[f'ERTH2SC{c}']) * AU_KM:.3f}"
-                              for j, c in enumerate("XYZ")})
-            if f.get("flux") and f["flux"] > 0 and d.get("mag") is not None and d.get("flux"):
-                # Per-frame magnitude on the detection's (aperture-corrected) scale.
-                mag = d["mag"] - 2.5 * math.log10(f["flux"] / d["flux"])
-                row["mag"] = f"{mag:.2f}"
-                row["rmsMag"] = f"{math.hypot(1.0857 / max(z, 1.0), PHOT_FLOOR_MAG):.2f}"
-                band = str(h.get("BAND", "")).strip()
-                row["band"] = f"W{band}" if wise and band else band
-            rows.append(row)
+            rms = math.hypot(math.sqrt(2.0) * fw / 2.3548 / z, ASTROM_FLOOR_ARCSEC)
+            if positions == "measured":
+                rms = max(rms, TRACK_FALLBACK_RMS)
+            rows.append(_row(d, f, h, f["mjd"], f["ra_deg"], f["dec_deg"], rms, perm, prov, _trksub(i, t_ref),
+                             station, fwhm_arcsec, scale, "track"))
     return rows
+
+
+def _spread(frames: list, n: int) -> list:
+    """At most ``n`` of ``frames`` (in time order), spread over them: the first, the last, evenly between."""
+    if len(frames) <= n:
+        return list(frames)
+    idx = sorted({round(k * (len(frames) - 1) / (n - 1)) for k in range(n)})
+    return [frames[k] for k in idx]
+
+
+def _row(d, f, h, mjd, ra, dec, rms, perm, prov, trk, station, fwhm_arcsec, scale, source) -> dict:
+    wise = _is_wise(h)
+    stn = station or ("C51" if wise else str(h.get("MPCCODE", "") or "XXX"))
+    row = {
+        "permID": perm, "provID": prov, "trkSub": trk, "mode": "CCD",
+        "stn": stn, "sys": "", "ctr": "", "pos1": "", "pos2": "", "pos3": "",
+        "obsTime": Time(mjd, format="mjd", scale="utc").isot[:23] + "Z",
+        "ra": f"{ra:.6f}", "dec": f"{dec:+.6f}",
+        "rmsRA": f"{rms:.3f}", "rmsDec": f"{rms:.3f}",
+        "astCat": "2MASS" if wise else "Gaia2", "mag": "", "rmsMag": "", "band": "",
+        "photCat": "", "notes": "", "remarks": "", "_positions": source,
+    }
+    if wise and "ERTH2SCX" in h:
+        row.update(sys="ICRF_KM", ctr="399",
+                   **{f"pos{j + 1}": f"{float(h[f'ERTH2SC{c}']) * AU_KM:.3f}" for j, c in enumerate("XYZ")})
+    if f.get("flux") and f["flux"] > 0 and d.get("mag") is not None and d.get("flux"):
+        # Per-frame magnitude on the detection's (aperture-corrected) scale.
+        z = max(float(f.get("z") or 0.0), 3.0)
+        row["mag"] = f"{d['mag'] - 2.5 * math.log10(f['flux'] / d['flux']):.2f}"
+        row["rmsMag"] = f"{math.hypot(1.0857 / z, PHOT_FLOOR_MAG):.2f}"
+        band = str(h.get("BAND", "")).strip()
+        row["band"] = f"W{band}" if wise and band else band
+    return row
 
 
 WISE_TELESCOPE = {"name": "WISE", "aperture": "0.4", "design": "Reflector", "detector": "Si:As"}

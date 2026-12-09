@@ -19,6 +19,9 @@ rough.
 
 import json
 import math
+import random
+import threading
+import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -31,6 +34,15 @@ from neodetect.io import world2pix
 from .query import http_get
 
 SKYBOT = "https://ssp.imcce.fr/webservices/skybot/api/conesearch.php"
+# SkyBoT queries in flight at once, in this process (a campaign fetches
+# several visits at a time; SkyBoT takes seconds per query and drops
+# connections when pressed).
+SKYBOT_SLOTS = threading.BoundedSemaphore(4)
+# SkyBoT fails some queries at random (since 2026-11-26 about 1 in 3:
+# "computeEphemeris ... SIGBUS", answered in ~2 s); a query is asked again
+# this many times, a few seconds apart, before the error goes up.
+SKYBOT_TRIES = 8
+SKYBOT_RETRY_S = 3.0  # wait before try k+1: k x this, plus up to as much again at random
 V_MINUS_W = {1: 1.8, 2: 1.9}  # sun V-W1 ~1.6, asteroids a little redder
 # W3/W4 (12/22 um) see an asteroid's own thermal emission, which reflected
 # light (V) doesn't predict: their magnitudes are left NaN (positions only).
@@ -45,16 +57,32 @@ def skybot_cone(mjd_utc: float, ra: float, dec: float, radius_deg: float,
                                     "-dec": f"{dec:.6f}", "-rd": f"{radius_deg:.4f}",
                                     "-mime": "text", "-output": "all", "-loc": loc,
                                     "-objFilter": obj_filter})
-        return parse_skybot(http_get(f"{SKYBOT}?{q}", timeout=180.0).decode("utf-8", "replace"))
+        with SKYBOT_SLOTS:
+            text = http_get(f"{SKYBOT}?{q}", timeout=180.0)
+        return parse_skybot(text.decode("utf-8", "replace"))
+    def asked(obj_filter):
+        for k in range(SKYBOT_TRIES):
+            try:
+                return query(obj_filter)
+            except Exception as e:  # SkyBoT's crash or the network: again, unless it's the comets' epoch
+                if _no_comets(e) or k + 1 == SKYBOT_TRIES:
+                    raise
+                time.sleep((k + 1) * SKYBOT_RETRY_S * (1.0 + random.random()))
     try:
-        return query("111")  # asteroids, planets, comets
+        return asked("111")  # asteroids, planets, comets
     except RuntimeError as e:
         # SkyBoT's comet ephemerides don't cover every epoch (early 2010:
         # "comet conesearch -> Bad request: Epoch ... not available"), and
         # then the whole query fails: retry without comets.
-        if "comet" not in str(e).lower():
+        if not _no_comets(e):
             raise
-        return query("110")
+        return asked("110")
+
+
+def _no_comets(e: Exception) -> bool:
+    """SkyBoT has no comet ephemerides for the epoch (a lasting answer, not worth asking again)."""
+    t = str(e).lower()
+    return "comet" in t and "not available" in t
 
 
 def parse_skybot(text: str) -> List[dict]:
@@ -119,17 +147,28 @@ def _fit_motion(mjd, ra, dec):
 
 def known_objects(seq, center, radius_deg: float, band: int = 1, max_v: float = 99.0,
                   log=None, loc: str = "500", v_minus: Optional[float] = None,
-                  source: str = "SkyBoT (IMCCE), shifted to the WISE spacecraft") -> dict:
+                  source: str = "SkyBoT (IMCCE), shifted to the WISE spacecraft",
+                  skybot: Optional[dict] = None) -> dict:
     """Known objects on the frames of ``seq`` (a ``neodetect.io.Sequence``),
     in truth.json format. Positions are shifted by each frame's
     ``ERTH2SC[XYZ]`` if present (WISE); a ground station passes its MPC
-    code as ``loc`` and its band's V-minus colour as ``v_minus``."""
+    code as ``loc`` and its band's V-minus colour as ``v_minus``.
+    ``skybot``: a dict caching SkyBoT's answers by (epoch, cone, observer),
+    shared by the bands of the same exposures (W3 and W4 query nothing twice)."""
     log = log or (lambda *a: None)
     vw = V_MINUS_W.get(band, math.nan) if v_minus is None else v_minus
     per_obj: Dict[str, dict] = {}
+    cache = {} if skybot is None else skybot
+
+    def cone(fr):
+        key = (round(fr.mjd, 7), round(float(center[0]), 6), round(float(center[1]), 6),
+               round(radius_deg, 4), loc)  # what the query sends
+        if key not in cache:
+            cache[key] = skybot_cone(fr.mjd, center[0], center[1], radius_deg, loc)
+        return [dict(r) for r in cache[key]]  # rows are edited below
+
     with ThreadPoolExecutor(4) as ex:  # SkyBoT takes seconds per query
-        results = list(ex.map(lambda fr: skybot_cone(fr.mjd, center[0], center[1], radius_deg, loc),
-                              seq.frames))
+        results = list(ex.map(cone, seq.frames))
     for k, (fr, rows) in enumerate(zip(seq.frames, results)):
         h = fr.header
         e2s = [h.get("ERTH2SCX", 0.0), h.get("ERTH2SCY", 0.0), h.get("ERTH2SCZ", 0.0)]
@@ -184,8 +223,8 @@ def known_objects(seq, center, radius_deg: float, band: int = 1, max_v: float = 
 
 
 def write_known(seq, out_dir, center, radius_deg: float, band: int = 1, max_v: float = 99.0,
-                log=None) -> Path:
-    doc = known_objects(seq, center, radius_deg, band, max_v, log)
+                log=None, skybot: Optional[dict] = None) -> Path:
+    doc = known_objects(seq, center, radius_deg, band, max_v, log, skybot=skybot)
     path = Path(out_dir) / "known.json"
     tmp = path.with_name("known.json.part")  # atomic: the campaign takes known.json as "fetched"
     tmp.write_text(json.dumps(doc, indent=1))

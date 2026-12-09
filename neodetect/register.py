@@ -41,11 +41,14 @@ from .cosmics import (estimate_sky, measured_sharpness, sharp_outliers, star_sha
                       streak_mask)
 from .io import Frame, Sequence, default_psf_fwhm_arcsec, robust_sigma, world2pix
 from .psf import FWHM_TO_SIGMA
+from .xp import host, module, of, to
 
 MIN_STATIC_FRAMES = 3  # valid frames needed for the second pass's static-sky estimate
 STATIC_RESID_FRAC = 0.1  # second pass: noise allowance for static-sky subtraction errors
 MAX_BAD_WEIGHT = 0.25  # bilinear weight of masked native pixels that invalidates a sample
 SIGNAL_NSIG = 3.0  # a masked pixel whose fill exceeds this many sigma is "on a source"
+MAP_STRIDE = 16  # px between the nodes where pixel maps are computed exactly
+MAP_TOL_PX = 1e-4  # a map cell whose midpoint misses the exact map by more is computed exactly
 
 
 @dataclass
@@ -132,6 +135,65 @@ def build_grid(frames: List[Frame], ref: int, region=None, margin_px: int = 4,
     return g
 
 
+def pixel_map(fn, h: int, w: int, stride: int = MAP_STRIDE, tol: float = MAP_TOL_PX):
+    """``fn(x, y) -> (u, v)`` (0-based pixel arrays) on every pixel of an
+    ``h`` x ``w`` image: computed exactly on nodes ``stride`` px apart and
+    interpolated with a bicubic spline between them. The WCS maps (TAN plus
+    a SIP polynomial) are smooth, so this matches the exact map to ~1e-7
+    px at a fraction of the cost (astropy's iterative SIP inverse on every
+    pixel was ~40% of registration). Each cell is checked at its midpoint;
+    cells where the spline misses by over ``tol`` px (e.g. far off a frame,
+    where the SIP inverse diverges and ``world2pix`` falls back to the
+    linear inverse) and their neighbors are computed exactly."""
+    from scipy.interpolate import RectBivariateSpline
+    xs = np.unique(np.r_[np.arange(0, w, stride), w - 1]).astype(float)
+    ys = np.unique(np.r_[np.arange(0, h, stride), h - 1]).astype(float)
+
+    def exact(x, y):
+        u, v = fn(x, y)
+        return np.asarray(u, float), np.asarray(v, float)
+    if len(xs) < 4 or len(ys) < 4:
+        yy, xx = np.mgrid[0:h, 0:w]
+        u, v = exact(xx.ravel().astype(float), yy.ravel().astype(float))
+        return u.reshape(h, w), v.reshape(h, w)
+    X, Y = np.meshgrid(xs, ys)
+    U, V = exact(X.ravel(), Y.ravel())
+    U, V = U.reshape(X.shape), V.reshape(X.shape)
+    if not (np.all(np.isfinite(U)) and np.all(np.isfinite(V))):
+        yy, xx = np.mgrid[0:h, 0:w]
+        u, v = exact(xx.ravel().astype(float), yy.ravel().astype(float))
+        return u.reshape(h, w), v.reshape(h, w)
+    su, sv = RectBivariateSpline(ys, xs, U), RectBivariateSpline(ys, xs, V)
+    px, py = np.arange(w, dtype=float), np.arange(h, dtype=float)
+    u, v = su(py, px), sv(py, px)
+    mx, my = 0.5 * (xs[:-1] + xs[1:]), 0.5 * (ys[:-1] + ys[1:])
+    MX, MY = np.meshgrid(mx, my)
+    eu, ev = exact(MX.ravel(), MY.ravel())
+    err = np.hypot(su.ev(MY.ravel(), MX.ravel()) - eu, sv.ev(MY.ravel(), MX.ravel()) - ev)
+    bad = ~(err <= tol).reshape(MX.shape)  # NaN counts as bad
+    if bad.any():
+        bad = ndimage.binary_dilation(bad, np.ones((3, 3), bool))
+        for j, i in zip(*np.nonzero(bad)):
+            y0, y1 = int(ys[j]), int(ys[j + 1]) + 1
+            x0, x1 = int(xs[i]), int(xs[i + 1]) + 1
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            cu, cv = exact(xx.ravel().astype(float), yy.ravel().astype(float))
+            u[y0:y1, x0:x1], v[y0:y1, x0:x1] = cu.reshape(yy.shape), cv.reshape(yy.shape)
+    return u, v
+
+
+def _grid_to_frame(grid: WCS, f: Frame):
+    """Frame pixel coordinates of every grid pixel, (fx, fy) of shape (gh, gw)."""
+    gw, gh = grid.pixel_shape
+    return pixel_map(lambda x, y: world2pix(f.wcs, *grid.all_pix2world(x, y, 0)), gh, gw)
+
+
+def _frame_to_grid(grid: WCS, f: Frame):
+    """Grid pixel coordinates of every native pixel of ``f``, (gx, gy) of its shape."""
+    h, w = f.shape
+    return pixel_map(lambda x, y: grid.all_world2pix(*f.wcs.all_pix2world(x, y, 0), 0), h, w)
+
+
 def _native_resid(f: Frame):
     """Sky-subtracted image and 1-sigma map."""
     sky = estimate_sky(f.data, f.bad)
@@ -150,14 +212,16 @@ def _sharpness(f: Frame, resid, sig):
 
 
 def _prepare_native(f: Frame, psf_sigma_native: float, outlier_nsig: float, resid, sig,
-                    sharp_fallback=None):
+                    sharp_fallback=None, xp=np):
     """Bad mask including sharp outliers. The outlier tests' ratio limits come
-    from the frame's stars, else ``sharp_fallback`` (the visit's)."""
+    from the frame's stars, else ``sharp_fallback`` (the visit's). Returns
+    ``xp`` arrays (the limits are measured on the CPU)."""
     bad = f.bad.copy()
     r = np.where(bad, 0.0, resid).astype(np.float32)
     s = np.where(bad | ~np.isfinite(sig), np.inf, sig).astype(np.float32)
     limits = star_sharpness_limits(r, s, bad, psf_sigma_native, fallback=sharp_fallback)
-    hits = sharp_outliers(resid, np.where(bad, np.inf, sig), bad, psf_sigma_native,
+    resid, sig, bad = to(xp, resid), to(xp, sig), to(xp, bad)
+    hits = sharp_outliers(resid, xp.where(bad, np.inf, sig), bad, psf_sigma_native,
                           nsig=outlier_nsig, limits=limits)
     n_hits = int(hits.sum())
     bad |= hits
@@ -166,20 +230,22 @@ def _prepare_native(f: Frame, psf_sigma_native: float, outlier_nsig: float, resi
 
 def _fill(img, bad, sigma):
     """Replace ``bad`` pixels by a Gaussian-weighted mean of the good ones."""
+    xp, ndi = of(img, bad)
     good = (~bad).astype(np.float64)
-    num = ndimage.gaussian_filter(np.where(bad, 0.0, img).astype(np.float64), sigma, mode="nearest")
-    den = ndimage.gaussian_filter(good, sigma, mode="nearest")
+    num = ndi.gaussian_filter(xp.where(bad, 0.0, img).astype(np.float64), sigma, mode="nearest")
+    den = ndi.gaussian_filter(good, sigma, mode="nearest")
     with np.errstate(invalid="ignore", divide="ignore"):
-        fill = np.where(den > 1e-3, num / den, 0.0)
-    return np.where(bad, fill, img).astype(np.float32)
+        fill = xp.where(den > 1e-3, num / den, 0.0)
+    return xp.where(bad, fill, img).astype(np.float32)
 
 
 def _static_sky(data, valid):
     """Per-pixel median over valid frames; NaN with fewer than MIN_STATIC_FRAMES."""
+    xp, _ = of(data, valid)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        med = np.nanmedian(np.where(valid, data, np.nan), axis=0)
-    return np.where(valid.sum(axis=0) >= MIN_STATIC_FRAMES, med, np.nan).astype(np.float32)
+        med = xp.nanmedian(xp.where(valid, data, np.nan), axis=0)
+    return xp.where(valid.sum(axis=0) >= MIN_STATIC_FRAMES, med, np.nan).astype(np.float32)
 
 
 def _second_pass(f: Frame, grid: WCS, static, scale, psf_sigma_native, outlier_nsig, resid, sig,
@@ -189,28 +255,26 @@ def _second_pass(f: Frame, grid: WCS, static, scale, psf_sigma_native, outlier_n
     broadens a cosmic ray enough to pass the first pass's tests; with
     ``streaks``, also long thin features (``cosmics.streak_mask``). Returns
     (mask, native x, y of its pixels on the grid, number of streak px)."""
+    xp, ndi = of(static, resid, sig, bad)
     h, w = f.shape
-    yy, xx = np.mgrid[0:h, 0:w]
-    ra, dec = f.wcs.all_pix2world(xx.ravel(), yy.ravel(), 0)
-    gx, gy = grid.all_world2pix(ra, dec, 0)
-    del ra, dec
+    gx, gy = (to(xp, a.ravel()) for a in _frame_to_grid(grid, f))
     gh, gw = static.shape
-    ok = np.isfinite(static)
+    ok = xp.isfinite(static)
     inside = (gx >= 0) & (gx <= gw - 1) & (gy >= 0) & (gy <= gh - 1)
-    coords = np.array([gy[inside], gx[inside]])
-    tn = np.full(h * w, np.nan)
-    tn[inside] = map_coordinates(np.where(ok, static, 0.0).astype(np.float64), coords, order=3,
-                                 mode="nearest") / scale
+    coords = xp.stack([gy[inside], gx[inside]])
+    tn = xp.full(h * w, np.nan)
+    tn[inside] = ndi.map_coordinates(xp.where(ok, static, 0.0).astype(np.float64), coords, order=3,
+                                     mode="nearest") / scale
     # Every sample within the cubic stencil of an unknown static sky is unknown.
-    near_nan = map_coordinates(ndimage.binary_dilation(~ok, np.ones((5, 5), bool)).astype(np.float32),
-                               coords, order=0, mode="nearest") > 0
-    tn[np.flatnonzero(inside)[near_nan]] = np.nan
+    near_nan = ndi.map_coordinates(ndi.binary_dilation(~ok, xp.ones((5, 5), bool)).astype(np.float32),
+                                   coords, order=0, mode="nearest") > 0
+    tn[xp.flatnonzero(inside)[near_nan]] = np.nan
     tn = tn.reshape(h, w)
-    known = np.isfinite(tn) & ~bad & np.isfinite(sig)
-    diff = np.where(known, resid - np.where(known, tn, 0.0), 0.0).astype(np.float32)
+    known = xp.isfinite(tn) & ~bad & xp.isfinite(sig)
+    diff = xp.where(known, resid - xp.where(known, tn, 0.0), 0.0).astype(np.float32)
     # Subtraction errors scale with the static sky (PSF and registration mismatch).
-    noise = np.where(known, np.sqrt(sig.astype(np.float64) ** 2
-                                    + (STATIC_RESID_FRAC * np.where(known, tn, 0.0)) ** 2),
+    noise = xp.where(known, xp.sqrt(sig.astype(np.float64) ** 2
+                                    + (STATIC_RESID_FRAC * xp.where(known, tn, 0.0)) ** 2),
                      np.inf).astype(np.float32)
     hits = sharp_outliers(diff, noise, ~known, psf_sigma_native, nsig=outlier_nsig, limits=limits)
     n_streak = 0
@@ -219,29 +283,28 @@ def _second_pass(f: Frame, grid: WCS, static, scale, psf_sigma_native, outlier_n
         n_streak = int(st.sum())
         hits |= st
     hits &= ~bad
-    return hits, gx.reshape(h, w)[hits], gy.reshape(h, w)[hits], n_streak
+    return hits, host(gx.reshape(h, w)[hits]), host(gy.reshape(h, w)[hits]), n_streak
 
 
 def register(seq: Sequence, ref: Optional[int] = None, region=None,
              outlier_nsig: float = 4.0, second_pass: bool = True, streaks: bool = True,
-             log=None, grid: Optional[WCS] = None) -> Registered:
+             log=None, grid: Optional[WCS] = None, gpu: bool = False) -> Registered:
     """Resample every frame onto a common grid (``grid``, e.g. another band's,
-    or one built around the frames: ``build_grid``)."""
+    or one built around the frames: ``build_grid``); ``gpu``: on the GPU
+    (CuPy, ``xp``), the result in NumPy arrays all the same."""
     log = log or (lambda *a: None)
+    xp, ndi = module(gpu)
     frames = seq.frames
     n = len(frames)
     ref = n // 2 if ref is None else ref
     grid = grid if grid is not None else build_grid(frames, ref, region)
     gw, gh = grid.pixel_shape
-    yy, xx = np.mgrid[0:gh, 0:gw]
-    g_ra, g_dec = grid.all_pix2world(xx.ravel(), yy.ravel(), 0)
-    del xx, yy
     grid_scale = float(np.sqrt(abs(np.linalg.det(grid.pixel_scale_matrix))) * 3600.0)
 
     zp_ref = frames[ref].magzp
-    data = np.zeros((n, gh, gw), np.float32)
-    var = np.zeros((n, gh, gw), np.float32)
-    valid = np.zeros((n, gh, gw), bool)
+    data = xp.zeros((n, gh, gw), np.float32)
+    var = xp.zeros((n, gh, gw), np.float32)
+    valid = xp.zeros((n, gh, gw), bool)
     psf_sigma = np.zeros(n)
     scale = np.ones(n)
     n_out = []
@@ -260,7 +323,7 @@ def register(seq: Sequence, ref: Optional[int] = None, region=None,
         resid, sig = natives[k]
         natives[k] = None
         resid, sig, bad, n_hits, limits = _prepare_native(f, sig_native, outlier_nsig, resid, sig,
-                                                          pooled)
+                                                          pooled, xp)
         n_out.append(n_hits)
         if second_pass:
             natives[k] = (resid, sig, bad, limits, sig_native)
@@ -269,22 +332,22 @@ def register(seq: Sequence, ref: Optional[int] = None, region=None,
 
         # Robust inverse: far off a frame (e.g. another band's grid around a
         # W4 cutout) the SIP inversion can diverge (io.world2pix).
-        fx, fy = (np.asarray(v, float) for v in world2pix(f.wcs, g_ra, g_dec))
+        fx, fy = (to(xp, a.ravel()) for a in _grid_to_frame(grid, f))
         fh, fw = f.shape
-        inside = (np.isfinite(fx) & np.isfinite(fy) & (fx > 1.0) & (fx < fw - 2.0)
+        inside = (xp.isfinite(fx) & xp.isfinite(fy) & (fx > 1.0) & (fx < fw - 2.0)
                   & (fy > 1.0) & (fy < fh - 2.0))
-        coords = np.array([fy[inside], fx[inside]])
-        img = map_coordinates(filled.astype(np.float64), coords, order=3, mode="nearest")
-        v = map_coordinates((sig.astype(np.float64)) ** 2, coords, order=1, mode="nearest")
-        on_source = bad & (np.abs(filled) > SIGNAL_NSIG * sig)
-        strict = ndimage.binary_dilation(on_source, structure=np.ones((3, 3), bool))
-        b = ((map_coordinates(bad.astype(np.float32), coords, order=1, mode="nearest") > MAX_BAD_WEIGHT)
-             | (map_coordinates(strict.astype(np.float32), coords, order=1, mode="nearest") > 0))
+        coords = xp.stack([fy[inside], fx[inside]])
+        img = ndi.map_coordinates(filled.astype(np.float64), coords, order=3, mode="nearest")
+        v = ndi.map_coordinates((sig.astype(np.float64)) ** 2, coords, order=1, mode="nearest")
+        on_source = bad & (xp.abs(filled) > SIGNAL_NSIG * sig)
+        strict = ndi.binary_dilation(on_source, structure=xp.ones((3, 3), bool))
+        b = ((ndi.map_coordinates(bad.astype(np.float32), coords, order=1, mode="nearest") > MAX_BAD_WEIGHT)
+             | (ndi.map_coordinates(strict.astype(np.float32), coords, order=1, mode="nearest") > 0))
 
-        ok = np.zeros(gh * gw, bool)
-        ok[np.flatnonzero(inside)[~b]] = True
-        dk = np.zeros(gh * gw, np.float32)
-        vk = np.zeros(gh * gw, np.float32)
+        ok = xp.zeros(gh * gw, bool)
+        ok[xp.flatnonzero(inside)[~b]] = True
+        dk = xp.zeros(gh * gw, np.float32)
+        vk = xp.zeros(gh * gw, np.float32)
         dk[inside] = img * scale[k]
         vk[inside] = v * scale[k] ** 2
         dk[~ok] = 0.0
@@ -292,7 +355,7 @@ def register(seq: Sequence, ref: Optional[int] = None, region=None,
         data[k] = dk.reshape(gh, gw)
         var[k] = vk.reshape(gh, gw)
         valid[k] = ok.reshape(gh, gw)
-        log(f"  frame {k}: {ok.mean():.0%} of grid covered, {n_hits} outlier px masked")
+        log(f"  frame {k}: {float(ok.mean()):.0%} of grid covered, {n_hits} outlier px masked")
 
     if second_pass and n >= MIN_STATIC_FRAMES + 1:
         # Second pass on the static-sky-subtracted frames: a cosmic ray on a
@@ -309,7 +372,7 @@ def register(seq: Sequence, ref: Optional[int] = None, region=None,
             n_streak.append(n_st)
             if not n2[-1]:
                 continue
-            inv = np.zeros((gh, gw), bool)
+            inv = np.zeros((gh, gw), bool)  # (CPU: a few thousand pixels)
             fin = np.isfinite(hx) & np.isfinite(hy)
             x0, y0 = np.floor(hx[fin]).astype(int), np.floor(hy[fin]).astype(int)
             for dy in range(-1, 3):
@@ -317,12 +380,14 @@ def register(seq: Sequence, ref: Optional[int] = None, region=None,
                     xi, yi = x0 + dx, y0 + dy
                     m = (xi >= 0) & (xi < gw) & (yi >= 0) & (yi < gh)
                     inv[yi[m], xi[m]] = True
+            inv = to(xp, inv)
             valid[k] &= ~inv
             data[k][inv] = 0.0
             var[k][inv] = 0.0
             n_out[k] += n2[-1]
         log(f"  second pass (static sky subtracted): {n2} more px masked, of which streaks {n_streak}")
 
+    data, var, valid = host(data), host(var), host(valid)
     return Registered(wcs=grid, data=data, var=var, valid=valid, times=seq.times,
                       psf_sigma_px=psf_sigma, flux_scale=scale, magzp=zp_ref,
                       n_outlier_px=n_out, frame_wcs=[f.wcs for f in frames],

@@ -15,9 +15,12 @@ can contribute two frames to a position; ``one_per_orbit`` keeps the frame
 whose center is nearest the target.
 """
 
+import contextlib
 import csv
 import io
 import math
+import random
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -75,15 +78,108 @@ class FrameInfo:
         return asdict(self)
 
 
-def http_get(url: str, timeout: float = 120.0, retries: int = 6) -> bytes:
-    """GET with retries and exponential backoff. IRSA answers 503 when too
-    many requests arrive at once, and occasionally times out."""
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    for attempt in range(retries):
+class Limiter:
+    """A shared, adaptive cap on the requests in flight to one server.
+
+    IRSA turns requests away at once (HTTP 503 in ~0.2 s) when too many
+    arrive together: a front-end limit, not a slow server. Retrying each
+    refused file with a long backoff wastes minutes per visit and keeps
+    hitting the limit. Instead every thread asks this limiter for a slot,
+    and the number of slots adapts (additive increase, multiplicative
+    decrease, as TCP does): each success adds ``grow``/limit (one slot per
+    1/``grow`` rounds of requests: slow, so the limit stays a little under
+    the server's and few requests are refused), each refusal cuts it by ``cut`` (at most once
+    per ``cooldown`` seconds, so a burst of refusals from requests already
+    in flight counts once). The limit stays within [``lo``, ``hi``]."""
+
+    def __init__(self, start: float = 6.0, lo: float = 1.0, hi: float = 12.0, cut: float = 0.7,
+                 cooldown: float = 2.0, grow: float = 0.2):
+        self.limit, self.lo, self.hi, self.cut, self.cooldown = float(start), lo, hi, cut, cooldown
+        self.grow = grow
+        self.cv = threading.Condition()
+        self.in_flight = 0
+        self.peak = 0
+        self.last_cut = 0.0
+        self.requests = self.refused = 0
+        self.wait_s = 0.0
+
+    @contextlib.contextmanager
+    def slot(self):
+        t = time.monotonic()
+        with self.cv:
+            while self.in_flight >= max(1, int(self.limit)):
+                self.cv.wait(1.0)
+            self.in_flight += 1
+            self.peak = max(self.peak, self.in_flight)
+            self.requests += 1
+            self.wait_s += time.monotonic() - t
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.read()
+            yield
+        finally:
+            with self.cv:
+                self.in_flight -= 1
+                self.cv.notify_all()
+
+    def success(self) -> None:
+        with self.cv:
+            self.limit = min(self.hi, self.limit + self.grow / self.limit)
+            self.cv.notify_all()
+
+    def busy(self) -> None:
+        with self.cv:
+            self.refused += 1
+            now = time.monotonic()
+            if now - self.last_cut >= self.cooldown:
+                self.limit = max(self.lo, self.limit * self.cut)
+                self.last_cut = now
+
+    def snapshot(self) -> dict:
+        with self.cv:
+            return {"requests": self.requests, "refused": self.refused, "limit": round(self.limit, 1),
+                    "in_flight": self.in_flight, "peak": self.peak, "wait_s": round(self.wait_s, 1)}
+
+
+# Every request to IRSA in this process shares one limiter: at most 12 at
+# once (3 fetchers x 4 connections, the most ever approved), starting at 6.
+IRSA = Limiter(start=6.0, lo=1.0, hi=12.0)
+BUSY_TRIES = 60  # a refused (429/503) request is retried this many times ...
+BUSY_PAUSE_MAX = 15.0  # ... after a jittered pause growing to at most this (s); ~10 min in all
+
+
+def _limiter_for(url: str) -> Optional[Limiter]:
+    return IRSA if urllib.parse.urlsplit(url).hostname == "irsa.ipac.caltech.edu" else None
+
+
+def http_get(url: str, timeout: float = 120.0, retries: int = 6) -> bytes:
+    """GET with retries. Requests to IRSA go through the shared ``IRSA``
+    limiter; a refusal (429/503: too many requests at once) is retried up
+    to ``BUSY_TRIES`` times after a short jittered pause (or the server's
+    Retry-After), while the limiter lowers the number in flight. Other
+    failures (5xx, timeouts) are retried ``retries`` times with exponential
+    backoff."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    lim = _limiter_for(url)
+    attempt = busy = 0
+    while True:
+        try:
+            with lim.slot() if lim else contextlib.nullcontext():
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    data = r.read()
+            if lim:
+                lim.success()
+            return data
         except urllib.error.HTTPError as e:
+            if e.code in (429, 503) and lim is not None:
+                lim.busy()
+                busy += 1
+                if busy >= BUSY_TRIES:
+                    raise RuntimeError(f"GET {url} failed: {e} ({busy} times)") from e
+                try:
+                    pause = min(60.0, float(e.headers.get("Retry-After") or ""))
+                except (TypeError, ValueError):
+                    pause = min(BUSY_PAUSE_MAX, 1.0 * 1.5 ** min(busy, 10))
+                time.sleep(pause * random.uniform(0.5, 1.5))
+                continue
             if e.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
                 raise RuntimeError(f"GET {url} failed: {e}") from e
             if e.code == 500 and b"does not overlap" in (e.read() or b""):
@@ -92,6 +188,7 @@ def http_get(url: str, timeout: float = 120.0, retries: int = 6) -> bytes:
             if attempt == retries - 1:
                 raise RuntimeError(f"GET {url} failed: {e}") from e
         time.sleep(3.0 * 2 ** attempt)
+        attempt += 1
 
 
 def search(ra: float, dec: float, band: int = 1, tables: Sequence[str] = ("neowiser",),

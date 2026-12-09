@@ -256,12 +256,13 @@ def self_calibrate(seq, cfg=None, n: int = 1, seed: int = 0, ratios=None,
     from .detector import detect
     log = log or (lambda *a: None)
     rng = np.random.default_rng(seed)
-    copies = []
+    copies, kept = [], []
     for i in range(n):
         log(f"null calibration: scrambled copy {i + 1}/{n}")
         res = detect(scrambled(seq, rng), cfg)
         copies.append([(d["score"], d["n_frames_used"], d["ra_deg"], d["dec_deg"])
                        for d in res.detections])
+        kept.append([compact(d) for d in res.detections])
     level = null_level([[c[0] for c in cp] for cp in copies], rank)
     if mode == "guard":
         if base is None:
@@ -281,7 +282,23 @@ def self_calibrate(seq, cfg=None, n: int = 1, seed: int = 0, ratios=None,
             "floor": dict(floor or {}),
             "thresholds": thr,
             "veto_sites": sites.tolist(),
-            "copy_top_scores": [sorted((c[0] for c in cp), reverse=True)[:rank] for cp in copies]}
+            "copy_top_scores": [sorted((c[0] for c in cp), reverse=True)[:rank] for cp in copies],
+            "copy_detections": kept}
+
+
+COPY_KEYS = ("score", "n_frames_used", "n_frames_covered", "consistency_p", "ra_deg", "dec_deg",
+             "rate_deg_day", "pa_deg", "accel_arcsec_day2", "flux", "mag")
+FRAME_KEYS = ("covered", "used", "z", "flux", "flux_err")
+
+
+def compact(d: dict) -> dict:
+    """What a scrambled copy's detection keeps (``copy_detections``): its
+    track's summary and per-frame fluxes -- every one of them false, the
+    examples a ranking of real detections learns false ones from
+    (``neowise.rank``)."""
+    out = {k: d.get(k) for k in COPY_KEYS}
+    out["frames"] = [{k: f.get(k) for k in FRAME_KEYS} for f in d.get("frames", [])]
+    return out
 
 
 def apply(detections: List[dict], thr: Dict[str, float], sites=None) -> int:

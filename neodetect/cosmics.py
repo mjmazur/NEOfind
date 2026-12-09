@@ -40,6 +40,7 @@ from scipy import ndimage
 
 from .io import robust_sigma
 from .psf import profile_1d
+from .xp import host, of, to
 
 
 def estimate_sky(data: np.ndarray, bad: np.ndarray, block: int = 32) -> np.ndarray:
@@ -168,37 +169,38 @@ def sharp_outliers(resid: np.ndarray, sigma_map: np.ndarray, bad: np.ndarray,
     """Mask of pixels too sharp to be a PSF (plus ``grow`` px around them).
     ``limits``: (axis, diagonal, box) ratio limits; default from the
     frame's stars (``star_sharpness_limits``)."""
-    r = np.where(bad, 0.0, resid).astype(np.float32)
-    s = np.where(bad | ~np.isfinite(sigma_map), np.inf, sigma_map).astype(np.float32)
+    xp, ndi = of(resid, sigma_map, bad)
+    r = xp.where(bad, 0.0, resid).astype(np.float32)
+    s = xp.where(bad | ~xp.isfinite(sigma_map), np.inf, sigma_map).astype(np.float32)
     if limits is None:
-        limits = star_sharpness_limits(r, s, bad, psf_sigma)
+        limits = star_sharpness_limits(host(r), host(s), host(bad), psf_sigma)
     axis, diag, box_lim = limits
-    hit = np.zeros(r.shape, bool)
+    hit = xp.zeros(r.shape, bool)
     # Masked neighbors are left out of the comparisons (counted as 0 they
     # would make a source next to a masked pixel look twice as sharp).
-    ok = (~bad & np.isfinite(s)).astype(np.float32)
+    ok = (~bad & xp.isfinite(s)).astype(np.float32)
 
     for (dy, dx), lim in (((0, 1), axis), ((1, 0), axis), ((1, 1), diag), ((1, -1), diag)):
         lim *= margin
         n_ok = _shift(ok, dy, dx) + _shift(ok, -dy, -dx)
-        pair = (_shift(r, dy, dx) + _shift(r, -dy, -dx)) / np.maximum(n_ok, 1.0)
-        noise = s * np.sqrt(1.0 + lim * lim / np.maximum(n_ok, 1.0))
-        hit |= (r - lim * np.maximum(pair, 0.0) > nsig * noise) & (r > nsig * s) & (n_ok > 0)
+        pair = (_shift(r, dy, dx) + _shift(r, -dy, -dx)) / xp.maximum(n_ok, 1.0)
+        noise = s * xp.sqrt(1.0 + lim * lim / xp.maximum(n_ok, 1.0))
+        hit |= (r - lim * xp.maximum(pair, 0.0) > nsig * noise) & (r > nsig * s) & (n_ok > 0)
 
     # 2x2 boxes anchored at (y, x) .. (y+1, x+1) against the surrounding ring.
     lim = margin * box_lim
-    s2 = np.where(np.isfinite(s), s, 0.0)
+    s2 = xp.where(xp.isfinite(s), s, 0.0)
     box = r + _shift(r, 0, 1) + _shift(r, 1, 0) + _shift(r, 1, 1)
     big = sum(_shift(r, dy, dx) for dy in range(-1, 3) for dx in range(-1, 3))
     n_big = sum(_shift(ok, dy, dx) for dy in range(-1, 3) for dx in range(-1, 3))
     n_box = ok + _shift(ok, 0, 1) + _shift(ok, 1, 0) + _shift(ok, 1, 1)
     n_ring = n_big - n_box
-    ring = (big - box) * 12.0 / np.maximum(n_ring, 1.0)
-    sig_box = np.sqrt(sum(_shift(s2, dy, dx) ** 2 for dy in (0, 1) for dx in (0, 1)))
+    ring = (big - box) * 12.0 / xp.maximum(n_ring, 1.0)
+    sig_box = xp.sqrt(sum(_shift(s2, dy, dx) ** 2 for dy in (0, 1) for dx in (0, 1)))
     noise = sig_box * math.sqrt(1.0 + 3.0 * lim * lim)  # ring has 3x the box's pixels
-    box_hit = ((box - lim * np.maximum(ring, 0.0) > nsig * noise) & (box > nsig * sig_box)
+    box_hit = ((box - lim * xp.maximum(ring, 0.0) > nsig * noise) & (box > nsig * sig_box)
                & (n_ring >= 6))
-    box_hit &= np.isfinite(s)
+    box_hit &= xp.isfinite(s)
     if box_hit.any():
         # Mark all four pixels of each flagged box.
         hit |= box_hit | _shift(box_hit, 0, -1) | _shift(box_hit, -1, 0) | _shift(box_hit, -1, -1)
@@ -206,7 +208,7 @@ def sharp_outliers(resid: np.ndarray, sigma_map: np.ndarray, bad: np.ndarray,
     hit |= sharp_model_hits(r, s, bad, psf_sigma)
     hit &= ~bad
     if grow > 0 and hit.any():
-        hit = ndimage.binary_dilation(hit, structure=np.ones((3, 3), bool), iterations=grow)
+        hit = ndi.binary_dilation(hit, structure=xp.ones((3, 3), bool), iterations=grow)
     return hit
 
 
@@ -229,34 +231,40 @@ def sharp_model_hits(r: np.ndarray, s: np.ndarray, bad: np.ndarray, psf_sigma: f
                      peak_nsig: float = 3.0, sum_nsig: float = 5.0,
                      dchi2: float = 12.0) -> np.ndarray:
     """Pixels (3x3 around each peak) where a sharp profile beats the PSF by ``dchi2``."""
+    xp, ndi = of(r, s, bad)
     h, w = r.shape
-    finite = np.isfinite(s)
-    s0 = np.where(finite, s, 1.0)
-    box = ndimage.uniform_filter(r, 3) * 9.0
-    box_sig = np.sqrt(ndimage.uniform_filter(np.where(finite, s0 * s0, 0.0), 3) * 9.0)
-    peak = ((r == ndimage.maximum_filter(r, 3)) & (r > peak_nsig * s0) & finite
+    finite = xp.isfinite(s)
+    s0 = xp.where(finite, s, 1.0)
+    s2 = xp.where(finite, s0 * s0, 0.0)
+    if xp is np:
+        box = ndi.uniform_filter(r, 3) * 9.0
+        box_sig = xp.sqrt(ndi.uniform_filter(s2, 3) * 9.0)
+    else:  # CuPy sums in the input's type: in double, rounded back (as close to SciPy as it gets)
+        box = ndi.uniform_filter(r.astype(np.float64), 3).astype(r.dtype) * 9.0
+        box_sig = xp.sqrt(xp.maximum(ndi.uniform_filter(s2.astype(np.float64), 3), 0.0).astype(s2.dtype) * 9.0)
+    peak = ((r == ndi.maximum_filter(r, 3)) & (r > peak_nsig * s0) & finite
             & (box > sum_nsig * box_sig))
     peak[:2, :] = peak[-2:, :] = False
     peak[:, :2] = peak[:, -2:] = False
-    ys, xs = np.nonzero(peak)
-    out = np.zeros((h, w), bool)
+    ys, xs = xp.nonzero(peak)
+    out = xp.zeros((h, w), bool)
     if ys.size == 0:
         return out
-    oy, ox = np.mgrid[-2:3, -2:3]
+    oy, ox = xp.mgrid[-2:3, -2:3]
     yy, xx = ys[:, None] + oy.ravel()[None], xs[:, None] + ox.ravel()[None]
     d = r[yy, xx].astype(np.float64)
-    wt = np.where(finite[yy, xx] & ~bad[yy, xx], 1.0 / s0[yy, xx] ** 2, 0.0)
+    wt = xp.where(finite[yy, xx] & ~bad[yy, xx], 1.0 / s0[yy, xx] ** 2, 0.0)
     best = []
     for sig in (psf_sigma, SHARP_SIGMA_PX):
-        t = _templates(round(float(sig), 3))
+        t = to(xp, _templates(round(float(sig), 3)))
         num = (wt * d) @ t.T
         den = wt @ (t * t).T
         with np.errstate(divide="ignore", invalid="ignore"):
-            gain = np.where((den > 0) & (num > 0), num * num / den, 0.0)
+            gain = xp.where((den > 0) & (num > 0), num * num / den, 0.0)
         best.append(gain.max(axis=1))  # chi^2 reduction of the best fit
     is_hit = best[1] - best[0] > dchi2
     out[ys[is_hit], xs[is_hit]] = True
-    return ndimage.binary_dilation(out, structure=np.ones((3, 3), bool))
+    return ndi.binary_dilation(out, structure=xp.ones((3, 3), bool))
 
 
 STREAK_LENGTH = 41  # px: line-filter length
@@ -293,7 +301,8 @@ def _line_mean(zc, ok, offsets):
     for dy, dx in offsets:
         num += _shift(zc, dy, dx)
         cnt += _shift(ok, dy, dx)
-    return np.where(cnt >= STREAK_MIN_COVERAGE * len(offsets), num / np.maximum(cnt, 1.0), 0.0)
+    xp, _ = of(zc)
+    return xp.where(cnt >= STREAK_MIN_COVERAGE * len(offsets), num / xp.maximum(cnt, 1.0), 0.0)
 
 
 def streak_mask(z: np.ndarray, ok: np.ndarray, length: int = STREAK_LENGTH,
@@ -307,7 +316,9 @@ def streak_mask(z: np.ndarray, ok: np.ndarray, length: int = STREAK_LENGTH,
     an asteroid's own wings can't make a line through it."""
     # Compact sources: a line beside a bright asteroid would otherwise pick up
     # its clipped wings (with row-correlated noise, enough for Oceana).
-    lab, n_lab = ndimage.label(ok & (z > STREAK_SOURCE_Z))
+    xp, ndi = of(z, ok)
+    # (labels and region shapes on the CPU: CuPy has no find_objects)
+    lab, n_lab = ndimage.label(host(ok & (z > STREAK_SOURCE_Z)))
     src = np.zeros(z.shape, bool)
     if n_lab:
         size = np.bincount(lab.ravel())
@@ -319,13 +330,14 @@ def streak_mask(z: np.ndarray, ok: np.ndarray, length: int = STREAK_LENGTH,
             ev = np.linalg.eigvalsh(np.cov(np.vstack([ys, xs])) + 1e-3 * np.eye(2))
             keep[i] = ev[1] <= STREAK_SOURCE_ELONGATION ** 2 * ev[0]
         src = ndimage.binary_dilation(keep[lab], iterations=STREAK_SOURCE_GROW)
+    src = to(xp, src)
     # Left-out pixels count as zero, not as missing: a line through a source is
     # diluted, not disqualified.
     okf = ok.astype(np.float32)
-    zc = np.where(ok & ~src, np.clip(z, -STREAK_CLIP, STREAK_CLIP), 0.0).astype(np.float32)
+    zc = xp.where(ok & ~src, xp.clip(z, -STREAK_CLIP, STREAK_CLIP), 0.0).astype(np.float32)
     offs = _line_offsets(length, n_dir)
     means = [_line_mean(zc, okf, o) for o in offs]
-    out = np.zeros(z.shape, bool)
+    out = xp.zeros(z.shape, bool)
     for i, m in enumerate(means):
         sel = m[::3, ::3]
         sel = sel[sel != 0]
@@ -335,12 +347,12 @@ def streak_mask(z: np.ndarray, ok: np.ndarray, length: int = STREAK_LENGTH,
         if not centers.any():
             continue
         cf = centers.astype(np.float32)
-        painted = np.zeros_like(cf)
+        painted = xp.zeros_like(cf)
         for dy, dx in offs[i]:
             painted += _shift(cf, -dy, -dx)  # the whole line through each center
         out |= painted > 0
     if out.any():
-        out = ndimage.binary_dilation(out, structure=np.ones((3, 3), bool))
+        out = ndi.binary_dilation(out, structure=xp.ones((3, 3), bool))
     # Compact sources on a line found without them are masked with it (knots
     # of a scattered-light streak are as compact as an asteroid).
     return out & ok

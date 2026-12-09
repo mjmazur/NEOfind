@@ -1,4 +1,4 @@
-"""Command-line interface: ``python -m neowise {visits,fetch,known,inject,scramble,sweep,survey,campaign,gate,reviewer}``.
+"""Command-line interface: ``python -m neowise {visits,fetch,known,inject,scramble,sweep,survey,campaign,gate,orbit,rank,reviewer}``.
 
     python -m neowise visits 150.0 2.0                  # list visits covering a position
     python -m neowise fetch 150.0 2.0 --visit 3         # download that visit (0.5 deg cutouts)
@@ -20,6 +20,11 @@ from astropy.time import Time
 
 from . import query
 from .download import download_visit
+
+# the plots (``plots.PLOTS``), listed here so --help needs no heavy imports
+PLOT_NAMES = ("completeness", "motion", "gallery", "orbits", "astrometry", "discovery", "scores", "brightness",
+              "vmag", "single_frame", "galactic", "ecliptic", "solar_system", "progress", "stacking", "recovery", "wise_catalog",
+              "orbit_gain", "sizes", "funnel", "yield", "review")
 
 DATA_DIR = Path("data/neowise")
 
@@ -90,7 +95,7 @@ def cmd_fetch(a):
     return 0
 
 
-def _known(visit_dir, center, size, band, max_v):
+def _known(visit_dir, center, size, band, max_v, skybot=None):
     if max_v is None:  # W3/W4 see asteroids by their thermal glow, far fainter than V 21
         max_v = 21.0 if band <= 2 else 99.0
     from neodetect.io import load_sequence
@@ -98,7 +103,7 @@ def _known(visit_dir, center, size, band, max_v):
     seq = load_sequence(visit_dir)
     _log("querying SkyBoT per frame for known objects")
     path = write_known(seq, visit_dir, center, radius_deg=size / 2 ** 0.5 + 0.05, band=band,
-                       max_v=max_v, log=_log)
+                       max_v=max_v, log=_log, skybot=skybot)
     _log(f"wrote {path}")
 
 
@@ -191,7 +196,8 @@ def cmd_campaign(a):
                    udp_port=a.udp_port, controller_ip=a.controller_ip, resume_delay=a.resume_delay, jobs=a.jobs, threads=a.threads, gpu_limit=a.gpu_limit,
                    yield_gpu=a.yield_gpu, yield_min_mib=a.yield_min_mib, yield_ignore=a.yield_ignore,
                    stack_rate_max=a.stack_rate_max, size=a.size, tables=a.tables,
-                   w4_min=a.w4_min, keep_fits=a.keep_fits, lat_max=a.lat_max, wide_share=a.wide_share)
+                   w4_min=a.w4_min, keep_fits=a.keep_fits, lat_max=a.lat_max, wide_share=a.wide_share,
+                   fetchers=a.fetchers)
     camp = C.Campaign(a.output, s, log=_log)
     if a.fields:
         fields = []
@@ -232,6 +238,71 @@ def cmd_gate(a):
     return 0
 
 
+def cmd_orbit(a):
+    try:
+        from . import orbit
+        prior = orbit.load_prior(a.prior)
+        orbit.orbit_visit(a.visit_dir, prior=prior, log=_log)
+    except Exception as e:  # the campaign's step: missing orbits must not fail the visit
+        _log(f"orbit on {a.visit_dir} failed: {e!r}")
+    return 0
+
+
+def cmd_digest2(a):
+    from . import digest2
+    done = digest2.run(a.out)
+    print(f"digest2: {len(done)} detections scored -> {Path(a.out) / digest2.RESULTS_NAME}")
+
+
+def cmd_orbit_prior(a):
+    from . import orbit
+    orbit.build_prior(a.out, max_new=a.max_new, log=_log)
+    return 0
+
+
+def cmd_orbit_check(a):
+    from . import orbit
+    orbit.check_known(a.out, log=print)
+    return 0
+
+
+def cmd_repeats(a):
+    from . import campaign as C, orbit, repeats
+    from pathlib import Path
+    db = C.connect(a.out)
+    repeats.assign(db)
+    grps = {r[0] for r in db.execute("SELECT DISTINCT grp FROM candidates WHERE grp IS NOT NULL")}
+    n = db.execute("SELECT COUNT(*) FROM candidates WHERE grp IS NOT NULL").fetchone()[0]
+    _log(f"repeats: {n} detections in {len(grps)} objects found more than once")
+    if not a.no_orbits:
+        p = Path(a.out) / orbit.PRIOR_NAME
+        k = C.fit_repeats(db, grps, orbit.load_prior(p) if p.exists() else None, log=_log)
+        _log(f"repeats: {k} joint orbits")
+    return 0
+
+
+def cmd_precovery(a):
+    from . import precovery
+    recs = precovery.build(a.out, refresh_jpl=a.refresh_jpl, recheck=a.recheck, log=_log)
+    for r in sorted(recs.values(), key=lambda r: (not (r["new"] and r["earlier"]), r["desig"])):
+        hz = r.get("horizons") or {}
+        print(f"{r['desig']:>12s} #{r['id']:<6d} {r['verdict'] or 'unreviewed':10s} "
+              f"{'earlier than the MPC record' if r['earlier'] else 'within the MPC record':28s} "
+              f"{'' if r['new'] else '(already reported) '}MPC {r['mpc']['first']}..{r['mpc']['last']} "
+              f"| {r['ident']}: {hz.get('off_arcsec')}\" off, 3 sigma {hz.get('sigma3_arcsec')}\" "
+              f"| {'spacecraft positions saved' if r['spacecraft'] else 'needs the orbit step (FITS)'}")
+    return 0
+
+
+def cmd_wise_lists(a):
+    from . import value
+    if not a.no_diameters:
+        value.fetch_diameters(a.out, refresh=a.refresh, log=_log)
+    if not a.no_assoc:
+        value.fetch_assoc(a.out, per_query=a.per_query, log=_log)
+    return 0
+
+
 def cmd_skymap(a):
     from .skymap import write_skymap
     path = write_skymap(a.output, a.out, uncatalogued_only=a.uncatalogued, include_likely=not a.confirmed_only)
@@ -252,8 +323,25 @@ def cmd_report(a):
     return 0
 
 
+def cmd_rank(a):
+    from . import rank
+    from . import rankimg
+    if a.images:
+        db = rank.C.connect(a.output)
+        rankimg.collect(a.output, db, workers=a.workers, threads=a.threads, limit=a.images_max, log=_log)
+        db.close()
+    if a.past:
+        rank.collect_past(a.output, n=a.past, workers=a.workers, threads=a.threads, log=_log)
+    if not (a.past or a.images) or a.train:
+        rank.run(a.output, log=_log)
+    return 0
+
+
 def cmd_reviewer(a):
-    from .reviewer import serve
+    from .reviewer import attribute, serve
+    if a.attribute:
+        attribute(a.output, a.attribute)
+        return 0
     serve(a.output, host=a.host, port=a.port)
     return 0
 
@@ -379,6 +467,8 @@ def main(argv=None) -> int:
                    help=f"minutes after SLAVEMSG_DETEND before searching again (default {d.resume_delay:g})")
     q.add_argument("--jobs", type=int, default=d.jobs, help=f"searches at a time (default {d.jobs})")
     q.add_argument("--threads", type=int, default=d.threads, help="CPU threads per search (default: CPUs / jobs)")
+    q.add_argument("--fetchers", type=int, default=d.fetchers,
+                   help=f"visits downloaded at a time, 4 connections to IRSA each (default {d.fetchers})")
     q.add_argument("--gpu-limit", type=float, default=d.gpu_limit,
                    help=f"share of the GPU searches may use (default {d.gpu_limit})")
     q.add_argument("--no-yield-gpu", dest="yield_gpu", action="store_false",
@@ -416,10 +506,70 @@ def main(argv=None) -> int:
     q.add_argument("--min-score", type=float, default=W4_MIN_SCORE)
     q.set_defaults(func=cmd_gate)
 
+    q = sub.add_parser("orbit", help="per-frame astrometry, spacecraft positions and ranging orbits "
+                                     "(with the W3/W4 thermal constraint) for a searched visit")
+    q.add_argument("visit_dir")
+    q.add_argument("--prior", help="orbit_prior.json for the population prior (default: none)")
+    q.set_defaults(func=cmd_orbit)
+
+    q = sub.add_parser("orbit-prior", help="the population prior for orbits (orbit_prior.json) from the "
+                                           "catalogued asteroids a campaign detected (asks JPL's SBDB)")
+    q.add_argument("out", help="campaign directory")
+    q.add_argument("--max-new", type=int, default=None, help="at most this many new SBDB queries")
+    q.set_defaults(func=cmd_orbit_prior)
+
+    q = sub.add_parser("digest2", help="digest2 NEO scores (Keys et al. 2019) of a campaign's detections, H from "
+                                       "the W3 flux (needs digest2.model.csv in the campaign directory)")
+    q.add_argument("out", help="campaign directory")
+    q.set_defaults(func=cmd_digest2)
+
+    q = sub.add_parser("orbit-check", help="the campaign's orbits of catalogued asteroids against their "
+                                           "catalogued orbits, and the thermal model's calibration")
+    q.add_argument("out", help="campaign directory")
+    q.set_defaults(func=cmd_orbit_check)
+
+    q = sub.add_parser("repeats", help="group a campaign's detections of one object (neighbouring fields "
+                                       "share exposures; by position and motion only) and fit one orbit to each")
+    q.add_argument("out", help="campaign directory")
+    q.add_argument("--no-orbits", action="store_true", help="group only")
+    q.set_defaults(func=cmd_repeats)
+
+    q = sub.add_parser("precovery", help="catalogued asteroids detected before the MPC's earliest observation of "
+                                         "them, checked against the MPC's record and JPL Horizons")
+    q.add_argument("out", help="campaign directory")
+    q.add_argument("--refresh-jpl", action="store_true", help="ask JPL again for the records' arcs")
+    q.add_argument("--recheck", action="store_true", help="ask the MPC and Horizons again for every detection")
+    q.set_defaults(func=cmd_precovery)
+
+    q = sub.add_parser("wise-lists", help="from IRSA: WISE's own list of the catalogued asteroids its single-exposure "
+                                          "catalogue detected in each searched frame, and NEOWISE's diameters "
+                                          "(for the plots comparing this search with WISE's)")
+    q.add_argument("out", help="campaign directory")
+    q.add_argument("--per-query", type=int, default=10, help="visits per IRSA query (one connection; default 10)")
+    q.add_argument("--no-assoc", action="store_true", help="skip the association lists")
+    q.add_argument("--no-diameters", action="store_true", help="skip NEOWISE's diameters")
+    q.add_argument("--refresh", action="store_true", help="fetch NEOWISE's diameters again")
+    q.set_defaults(func=cmd_wise_lists)
+
+    q = sub.add_parser("rank", help="P(real) of every detection, beyond its track score (neowise.rank)")
+    q.add_argument("output", help="campaign directory")
+    q.add_argument("--past", type=int, default=0, metavar="N",
+                   help="first make scrambled copies of N past visits (CPU, lowest priority; W4 fetched again)")
+    q.add_argument("--images", action="store_true",
+                   help="first measure the detections on the images of visits whose W3 FITS are here and not "
+                        "measured yet (neowise.rankimg; CPU, lowest priority)")
+    q.add_argument("--images-max", type=int, default=None, metavar="N", help="with --images: at most N visits")
+    q.add_argument("--workers", type=int, default=2, help="visits at a time with --past/--images (default 2)")
+    q.add_argument("--threads", type=int, default=8, help="CPU threads per visit with --past/--images (default 8)")
+    q.add_argument("--train", action="store_true", help="with --past/--images: train and score afterwards")
+    q.set_defaults(func=cmd_rank)
+
     q = sub.add_parser("reviewer", help="web page for the blind review of a campaign's detections")
     q.add_argument("output", help="campaign directory")
     q.add_argument("--host", default="127.0.0.1")
     q.add_argument("--port", type=int, default=8765)
+    q.add_argument("--attribute", metavar="INITIALS",
+                   help="give every verdict that names no reviewer to INITIALS, and exit (stop the page first)")
     q.set_defaults(func=cmd_reviewer)
 
     q = sub.add_parser("skymap", help="sky map (PNG) of a campaign's confirmed and likely asteroids")
@@ -433,9 +583,7 @@ def main(argv=None) -> int:
                                      "not catalogued, astrometry, and checks on the search")
     q.add_argument("output", help="campaign directory")
     q.add_argument("-o", "--out", help="directory for the PNGs (default OUT/plots)")
-    q.add_argument("--only", nargs="+", choices=("completeness", "motion", "gallery", "astrometry", "discovery", "scores",
-                                                 "brightness", "galactic", "ecliptic", "solar_system", "progress"),
-                   help="just these plots")
+    q.add_argument("--only", nargs="+", choices=PLOT_NAMES, help="just these plots")
     q.add_argument("--confirmed-only", action="store_true", help="leave out the detections marked likely")
     q.set_defaults(func=cmd_plots)
 

@@ -261,14 +261,26 @@ def default_aperture_ee(frame: "Frame") -> float:
 # frames of 8 visits at every orientation to ~0.01 px; the real PSF is
 # slightly asymmetric.
 WISE_W1_CENTROID_OFFSET_PX = (0.147, 0.085)
+# Real WISE W3, the same way against the All-Sky single-exposure catalog
+# (allsky_4band_p1bs_psd): median of 2041 isolated stars (S/N > 20) in 40
+# cryogenic visits, star-to-star MAD 0.03-0.04 px; the same to ~0.01 px in
+# every scan orientation, across the detector and at every S/N (3 Dec 2026).
+# W4: too few stars to measure (5 gave about the same); not corrected.
+WISE_W3_CENTROID_OFFSET_PX = (-0.060, -0.113)
+WISE_CENTROID_OFFSET_PX = {"1": WISE_W1_CENTROID_OFFSET_PX, "3": WISE_W3_CENTROID_OFFSET_PX}
+
+
+def wise_centroid_offset(band) -> tuple:
+    """The real-WISE offset for ``band`` ("3", "W3", 3), else (0, 0)."""
+    return WISE_CENTROID_OFFSET_PX.get(str(band or "").upper().lstrip("W"), (0.0, 0.0))
 
 
 def default_centroid_offset(frame: "Frame") -> tuple:
     """(dx, dy) native px to subtract from Gaussian-fit positions: the
-    real-WISE W1 offset above, else (0, 0) (the Gaussian is the PSF in
-    simulations; unknown otherwise)."""
-    if _is_real_wise(frame.header) and str(frame.band or "").upper() in ("1", "W1"):
-        return WISE_W1_CENTROID_OFFSET_PX
+    real-WISE W1 or W3 offset above, else (0, 0) (the Gaussian is the PSF
+    in simulations; unknown otherwise)."""
+    if _is_real_wise(frame.header):
+        return wise_centroid_offset(frame.band)
     return (0.0, 0.0)
 
 
@@ -459,9 +471,12 @@ def default_psf_fwhm_arcsec(frame: Frame) -> float:
 
 
 def robust_sigma(x) -> float:
-    x = np.asarray(x, dtype=np.float64)
-    x = x[np.isfinite(x)]
+    """1.4826 x the median absolute deviation of the finite values (NumPy or CuPy)."""
+    from .xp import of
+    xp, _ = of(x)
+    x = xp.asarray(x, dtype=xp.float64)
+    x = x[xp.isfinite(x)]
     if x.size == 0:
         return math.nan
-    med = np.median(x)
-    return 1.4826 * float(np.median(np.abs(x - med)))
+    med = xp.median(x)
+    return 1.4826 * float(xp.median(xp.abs(x - med)))

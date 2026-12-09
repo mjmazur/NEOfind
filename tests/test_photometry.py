@@ -49,9 +49,11 @@ def test_aperture_correction_is_one_for_gaussian_stars_and_falls_back():
 def test_centroid_offset_default_only_for_real_wise_w1():
     from types import SimpleNamespace
     from astropy.io import fits
-    from neodetect.io import WISE_W1_CENTROID_OFFSET_PX, default_centroid_offset
+    from neodetect.io import WISE_W1_CENTROID_OFFSET_PX, WISE_W3_CENTROID_OFFSET_PX, default_centroid_offset
     h = fits.Header({"TELESCOP": "WISE"})
     assert default_centroid_offset(SimpleNamespace(header=h, band="1")) == WISE_W1_CENTROID_OFFSET_PX
     assert default_centroid_offset(SimpleNamespace(header=h, band="2")) == (0.0, 0.0)
+    assert default_centroid_offset(SimpleNamespace(header=h, band="3")) == WISE_W3_CENTROID_OFFSET_PX
+    assert default_centroid_offset(SimpleNamespace(header=h, band="4")) == (0.0, 0.0)
     h["SIMULATD"] = True
     assert default_centroid_offset(SimpleNamespace(header=h, band="1")) == (0.0, 0.0)

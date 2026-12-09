@@ -5,6 +5,7 @@ import json
 import math
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from http.server import ThreadingHTTPServer
@@ -97,12 +98,14 @@ def test_w4_gate_pass_fail_and_no_w4(tmp_path, monkeypatch):
     dets = [_det(25.0, 10.3), _det(25.1, 10.3), _det(25.2, 10.3, status="known"),
             _det(25.3, 10.3, confirm_score=5.0, n_frames_used=3)]
     d3, d4 = _visit(tmp_path, dets)
-    monkeypatch.setattr(confirm, "forced_scores", lambda comp, ds: [4.2, 1.0, 3.5][:len(ds)])
+    monkeypatch.setattr(confirm, "forced_photometry", lambda comp, ds: [
+        {"score": s, "flux": 10.0 * s, "flux_err": 1.0} for s in [4.2, 1.0, 3.5, 0.5][:len(ds)]])
     counts = C.w4_gate(d3, 3.0, log=lambda *a: None)
     assert counts == {"pass": 3, "fail": 1, "no-w4": 0}  # catalogued ones too: the review is blind
     out = json.loads((d3 / "detections.json").read_text())["detections"]
     assert [d.get("w4_gate") for d in out] == ["pass", "fail", "pass", "pass"]
     assert out[3]["w4_score"] == 5.0  # the short-track confirmation's score is reused
+    assert [d["w4_phot"]["flux"] for d in out] == [42.0, 10.0, 35.0, 5.0]  # photometry for all
 
     d3b, _ = _visit(tmp_path / "b", [_det(25.0, 10.3)], w4=False)
     assert C.w4_gate(d3b, 3.0, log=lambda *a: None) == {"pass": 0, "fail": 0, "no-w4": 1}
@@ -169,7 +172,7 @@ def test_backfill_sheets_redoes_searched_visits_first(tmp_path):
         time.sleep(0.05)
     camp.stop.set()
     t.join(10)
-    assert steps[:3] == ["gate", "sheets", ("record", True)]  # no new search
+    assert steps[:4] == ["gate", "orbit", "sheets", ("record", True)]  # no new search
     assert "detect" not in steps  # and --max-visits 2 is reached: 'new' waits
 
 
@@ -200,8 +203,12 @@ def test_reviewer_verdicts_reach_review_json_and_the_final_list(tmp_path):
                               _det(25.2, 10.3, w4_gate="no-w4"), _det(25.3, 10.3, w4_gate="fail"),
                               _det(25.4, 10.3, status="known", w4_gate="pass", known="2001 VS44", known_id="64477")])
     camp.sql("INSERT INTO visits (dir, field_id, status) VALUES (?, 1, 'searching')", (str(d3),))
+    (d3 / "known.json").write_text(json.dumps({"asteroids": [
+        {"id": "12", "name": "Victoria", "v_mag": 12.0}, {"id": "64477", "name": "2001 VS44", "v_mag": 17.3}]}))
     camp.record(str(d3), 300.0)
-    camp.sql("UPDATE candidates SET known_name=NULL WHERE status='known'")  # recorded before the names were kept
+    assert [tuple(r) for r in camp.sql("SELECT det, known_v FROM candidates ORDER BY det")] == [
+        (0, None), (1, None), (2, None), (3, 17.3)]  # SkyBoT's predicted V of the catalogued one
+    camp.sql("UPDATE candidates SET known_name=NULL, known_v=NULL WHERE status='known'")  # recorded before these were kept
     rv = R.Reviewer(camp.out)  # names them from detections.json
     todo = rv.candidates("todo")
     assert len(todo) == 4  # every detection, whatever its W4 gate or catalogue match
@@ -218,6 +225,7 @@ def test_reviewer_verdicts_reach_review_json_and_the_final_list(tmp_path):
     assert [(r["verdict"], r["catalogue"]) for r in final] == [
         ("confirmed", "suspect"), ("confirmed", "known"), ("likely", "suspect")]
     assert final[0]["note"] == "clear in the stack"
+    assert [r["v_predicted"] for r in final] == ["", "17.3", ""]  # filled again by the reviewer
     assert rv.candidates("todo") == []
     assert rv.candidates("results")[0]["status"]  # with a verdict, the match is shown
     assert {c["det"]: c["known_name"] for c in rv.candidates("confirmed")} == {0: "", 3: "2001 VS44 (64477)"}
@@ -229,6 +237,48 @@ def test_reviewer_verdicts_reach_review_json_and_the_final_list(tmp_path):
     assert sorted(v["verdict"] for v in json.loads((d3 / "review.json").read_text())["verdicts"]) == [
         "confirmed", "likely", "rejected"]
     assert len((camp.out / "confirmed.csv").read_text().splitlines()) == 3
+
+    rv.verdict(by_det[3], "likely", reviewer="AB")  # likely on a catalogued asteroid: recorded as confirmed
+    assert {tuple(r) for r in camp.sql("SELECT reviewer, verdict FROM reviews WHERE cid=?", (by_det[3],))} == {
+        ("", "confirmed"), ("AB", "confirmed")}
+    assert rv.candidates("confirmed")[-1]["det"] == 3 and not rv.candidates("disputed")
+    camp.sql("UPDATE candidates SET status='known' WHERE id=?", (by_det[1],))  # catalogued since it was called likely
+    assert rv.confirm_catalogued_likely() == 1
+    assert {c["det"] for c in rv.candidates("confirmed")} == {1, 3} and rv.candidates("likely") == []
+    assert sorted(v["verdict"] for v in json.loads((d3 / "review.json").read_text())["verdicts"]) == [
+        "confirmed", "confirmed", "rejected"]
+    assert rv.confirm_catalogued_likely() == 0
+
+
+def test_to_review_keeps_exactly_two_catalogued_per_uncatalogued(tmp_path):
+    camp = _campaign(tmp_path)
+    d3, _ = _visit(tmp_path, [_det(25.0, 10.0), _det(25.1, 10.0)]
+                   + [_det(25.2 + 0.01 * k, 10.3, status="known", known=f"A{k}", known_id=str(k)) for k in range(30)])
+    camp.sql("INSERT INTO visits (dir, field_id, status) VALUES (?, 1, 'searching')", (str(d3),))
+    camp.record(str(d3), 300.0)
+    rv = R.Reviewer(camp.out)
+    known = {r[0] for r in camp.sql("SELECT id FROM candidates WHERE status='known'")}
+    todo = {c["id"] for c in rv.candidates("todo")}
+    assert len(todo) == 2 + 2 * R.KNOWN_PER_UNKNOWN == 6 and len(todo & known) == 4
+    first = min(todo - known)
+    rv.verdict(first, "rejected")
+    left = {c["id"] for c in rv.candidates("todo")}
+    assert len(left & known) == R.KNOWN_PER_UNKNOWN and left & known < todo & known  # the ones picked last drop out
+
+
+def test_strong_catalogued_detections_are_confirmed_without_review(tmp_path):
+    camp = _campaign(tmp_path)
+    d3, _ = _visit(tmp_path, [_det(25.0, 10.0, score=80.0),  # not catalogued: always reviewed
+                              _det(25.1, 10.3, status="known", score=80.0, known="A1", known_id="1"),
+                              _det(25.2, 10.3, status="known", score=50.0, known="A2", known_id="2")])
+    camp.sql("INSERT INTO visits (dir, field_id, status) VALUES (?, 1, 'searching')", (str(d3),))
+    camp.record(str(d3), 300.0)
+    rv = R.Reviewer(camp.out)
+    assert {c["det"] for c in rv.candidates("todo")} == {0, 2}
+    assert [(c["det"], c["note"]) for c in rv.candidates("confirmed")] == [(1, R.AUTO_CONFIRM_NOTE)]
+    assert {tuple(r) for r in camp.sql("SELECT reviewer, verdict FROM reviews")} == {("", "confirmed")}
+    assert [v["verdict"] for v in json.loads((d3 / "review.json").read_text())["verdicts"]] == ["confirmed"]
+    assert rv.confirm_strong_catalogued() == 0
 
 
 def test_reviewer_waits_for_blind_sheets(tmp_path):
@@ -266,9 +316,20 @@ def test_reviewer_http_api(tmp_path):
         assert C.read_control(camp.out)["paused"] is True
         st = call("/api/state")
         assert st["counts"]["todo"] == 1 and st["control"]["paused"]
-        call("/api/verdict", {"id": cands[0]["id"], "verdict": "confirmed"})
-        assert call("/api/candidates?view=confirmed")[0]["verdict"] == "confirmed"
+        with pytest.raises(urllib.error.HTTPError) as e:  # a verdict needs the reviewer's initials
+            call("/api/verdict", {"id": cands[0]["id"], "verdict": "confirmed"})
+        assert e.value.code == 400
+        assert call("/api/claim", {"id": cands[0]["id"], "reviewer": "abc"}) == {"ok": True}
+        assert call("/api/claim", {"id": cands[0]["id"], "reviewer": "XYZ"}) == {"ok": False, "by": "ABC"}
+        call("/api/verdict", {"id": cands[0]["id"], "verdict": "confirmed", "reviewer": "abc"})
+        c = call("/api/candidates?view=confirmed")[0]
+        assert c["verdict"] == "confirmed" and c["reviewers"] == "ABC" and c["reviews"][0]["reviewer"] == "ABC"
+        assert call("/api/candidates?view=confirmed&by=XYZ") == []
+        assert call("/api/claim", {"id": cands[0]["id"], "reviewer": "XYZ"})["verdict"] == "confirmed"
         assert call("/api/results") == {"confirmed": {"suspect": 1}}
+        assert call("/api/results?by=ABC") == {"confirmed": {"suspect": 1}}
+        assert call("/api/reviewers")["reviewers"][0]["confirmed"] == 1
+        assert call("/api/state?reviewer=ABC")["reviewer_names"] == ["ABC"]
         assert call("/api/candidates?view=notcat")[0]["status"] == "suspect"
         r = call("/api/export", {"submitter": "J. Smith"})  # the fake FITS can't be read: skipped, not a crash
         assert r["observations"] == 0 and len(r["skipped"]) == 1
@@ -348,7 +409,8 @@ def test_mpc_export_of_the_confirmed_not_catalogued(tmp_path, monkeypatch):
     assert rv.export_mpc()["problems"] == ["no submitter name", "no measurer names"]
     rv.save_mpc_settings({"submitter": "J. Smith", "observers": ["A. B", " "], "include_likely": False})
     r = rv.export_mpc()
-    assert r["objects"] == 1 and r["observations"] == len(T) and not r["problems"]
+    # nothing measured on its frames: 3 positions on its track (``report.ades_rows``, positions="measured")
+    assert r["objects"] == 1 and r["observations"] == 3 and not r["problems"]
     text = Path(r["path"]).read_text()
     for line in ("# version=2017", "! mpcCode C51", "! name J. Smith", "! name A. B", "! aperture 0.4",
                  "! design Reflector", "! detector Si:As"):
@@ -358,9 +420,29 @@ def test_mpc_export_of_the_confirmed_not_catalogued(tmp_path, monkeypatch):
     assert "mag" not in cols and "band" not in cols and "permID" not in cols  # no W3 photometry, no designation
     assert {ln.split("|")[cols.index("trkSub")].strip() for ln in table[1:]} == {R.trksub(by_det[0])}
     listed = list(csv.DictReader(open(Path(r["path"]).with_suffix(".csv"))))
-    assert [x["trkSub"] for x in listed] == [R.trksub(by_det[0])]
+    assert [x["trkSub"] for x in listed] == [R.trksub(by_det[0])] and listed[0]["positions"] == "track"
     assert rv.export_mpc(include_likely=True)["objects"] == 2
     assert R.trksub(1) == "NF000001" and R.trksub(36) == "NF000010"
+
+    # a precovery of the catalogued one (``neowise precovery``), under its number, with no FITS
+    from neowise import precovery as PC
+    monkeypatch.setattr(ncli, "_review_frames", lambda doc, d: (_ for _ in ()).throw(SystemExit("FITS gone")))
+    doc = json.loads((d3 / "detections.json").read_text())
+    doc["frames"] = [{"erth2sc": [4e-5, 2e-5, 1e-5]} for _ in T]
+    (d3 / "detections.json").write_text(json.dumps(doc))
+    rec = {"id": by_det[2], "visit_dir": str(d3), "det": 2, "name": "2001 VS44 (64477)", "desig": "64477",
+           "verdict": "confirmed", "new": True, "earlier": True, "spacecraft": True, "ident": "verified",
+           "mpc": {"first": "2015-01-10"}}
+    (camp.out / PC.NAME).write_text(json.dumps({"detections": {str(by_det[2]): rec}}))
+    r = rv.export_mpc()
+    assert r["precoveries"] == 1 and r["observations"] == 3  # the others' FITS are gone: skipped
+    table = [ln for ln in Path(r["path"]).read_text().splitlines() if not ln.startswith(("#", "!"))]
+    cols = [c.strip() for c in table[0].split("|")]
+    assert {ln.split("|")[cols.index("permID")].strip() for ln in table[1:]} == {"64477"}
+    assert rv.export_mpc(include_precoveries=False)["objects"] == 0
+    (camp.out / PC.NAME).write_text(json.dumps({"detections": {str(by_det[2]): dict(rec, ident="skybot-only")}}))
+    assert rv.export_mpc()["precoveries"] == 0
+    assert rv.export_mpc(include_skybot_only=True)["precoveries"] == 1
 
 
 def test_a_visit_counts_as_fetched_only_with_every_frame(tmp_path):
@@ -413,7 +495,18 @@ def test_result_plots(tmp_path, monkeypatch):
     doc["known_eval"] = [{"id": "5591", "rate_deg_day": 0.2, "n_frames_covered": 6, "measured_at_truth": 30.0},
                          {"id": "2010 AB", "rate_deg_day": 0.3, "n_frames_covered": 6, "measured_at_truth": 3.0},
                          {"id": "2010 CD", "rate_deg_day": 0.3, "n_frames_covered": 2, "measured_at_truth": 50.0}]
+
+    def fit(a, e, i, p_neo, chi2=4.0):  # an orbit summary as ``neowise orbit`` writes it
+        qs = lambda m, w: {"p2.5": m - 2 * w, "p16": m - w, "p50": m, "p84": m + w, "p97.5": m + 2 * w}
+        sm = {"a": qs(a, 0.2), "e": qs(e, 0.05), "i": qs(i, 1.0), "q": qs(a * (1 - e), 0.2), "r_helio": qs(2.0, 0.2),
+              "p_neo": p_neo}
+        return {"n_obs": 6, "chi2_min": chi2, "dof": 8, "arc_h": 20.0, "flat": dict(sm, p_neo=0.6),
+                "population": sm, "samples": {"population": [[a, e, i, 30.0, 40.0, 50.0]] * 3}}
+    doc["detections"][0]["orbit"] = fit(2.3, 0.15, 5.0, 0.0)
+    doc["detections"][1]["orbit"] = fit(1.5, 0.4, 20.0, 0.9)
     (d3 / "detections.json").write_text(json.dumps(doc))
+    (camp.out / "orbit_elements_cache.json").write_text(json.dumps(
+        {"5591": {"a": 2.35, "e": 0.14, "i": 5.5, "q": 2.0, "name": "5591 Koyo"}}))
     pred = [dict(f, dec_deg=f["dec_deg"] + 1.0 / 3600) for f in doc["detections"][0]["frames"]]  # 1" north
     (d3 / "known.json").write_text(json.dumps({"asteroids": [
         {"id": "5591", "name": "Koyo", "class": "MB>Inner", "err": [0.3] * 6, "dist_au": 1.5, "frames": pred},
@@ -463,9 +556,22 @@ def test_result_plots(tmp_path, monkeypatch):
     (o,) = dl["objects"]
     assert (dl["n"], dl["before"], o["id"], o["source"], o["discovered"]) == (1, 1, by_det[0], "discovery", "2014-11-14")
     assert sum(dl["discovery"]) == 1 and sum(dl["designation"]) == 0 and dl["edges"][0] == P.LAG_MIN
+    ob = d["orbits"]  # the uncatalogued fast one fitted, the likely one not; the catalogued one checks the fits
+    (o,) = ob["objects"]
+    assert (o["id"], o["variant"], o["quality"], o["p_neo_pop"], o["p_neo_flat"]) == (by_det[1], "population", "good", 0.9, 0.6)
+    assert o["likely_neo"]
+    assert ob["unfitted"] == 1 and len(o["path"]) == 181 and len(o["cloud"]) == 3
+    r = math.hypot(*o["cloud"][0])  # on its orbit: between perihelion and aphelion
+    assert 1.5 * 0.6 - 1e-6 <= r <= 1.5 * 1.4 + 1e-6
+    val = {v["variant"]: v for v in ob["validation"]}
+    assert val["population"]["n"] == 1 and val["population"]["a_in68"] == 1.0 and abs(val["population"]["a_err"] - 0.05) < 1e-9
+    assert ob["quality"]["catalogued"]["good"] == 1 and ob["quality"]["not catalogued"]["n"] == 1
     for name in P.PLOTS:
         assert rv.plot_png(name).startswith(b"\x89PNG")
     assert rv.plot_png("nope") is None
+    from neowise import report
+    pdf = report.write_report(camp.out, tmp_path / "report.pdf", lookup=False)
+    assert pdf.read_bytes().startswith(b"%PDF")
     pdf = rv.report_pdf()
     assert pdf.startswith(b"%PDF") and len(pdf) > 50_000
     from neowise import report as REP
@@ -573,3 +679,153 @@ def test_worker_takes_fetched_visits_first_in_first_out(tmp_path):
     camp.active.set()
     camp.worker(0)
     assert seen == ["a"]  # fetched first, though its field comes later
+
+
+def test_fetchers_never_take_the_same_visit_or_field(tmp_path, monkeypatch):
+    import threading
+    camp = C.Campaign(tmp_path / "camp", C.Settings(fetchers=3, prefetch=100))
+    camp.active.set()
+    camp.db.executemany("INSERT INTO fields (id, ra, dec, ord, status) VALUES (?, ?, 0, ?, 'pending')",
+                        [(i, 10.0 + i, i) for i in range(6)])
+    camp.db.commit()
+    monkeypatch.setattr(camp, "_sleep", lambda s: camp.stop.wait(0.01) and (_ for _ in ()).throw(C.Interrupted()))
+    listed, fetched, busy = [], [], set()
+    lock = threading.Lock()
+
+    def take(kind, key):
+        with lock:
+            assert (kind, key) not in busy, f"{kind} {key} taken twice"
+            busy.add((kind, key))
+        time.sleep(0.02)  # long enough for the other fetchers to try for it
+        with lock:
+            busy.discard((kind, key))
+
+    def list_field(f):
+        take("field", f["id"])
+        listed.append(f["id"])
+        with camp.lock, camp.db:
+            camp.db.executemany("INSERT INTO visits (dir, field_id, mjd, status) VALUES (?, ?, ?, 'listed')",
+                                [(str(tmp_path / f"v{f['id']}_{j}"), f["id"], float(j)) for j in range(2)])
+            camp.db.execute("UPDATE fields SET status='listed' WHERE id=?", (f["id"],))
+        return 2
+
+    def fetch(row):
+        take("visit", row["dir"])
+        fetched.append(row["dir"])
+        camp.sql("UPDATE visits SET status='fetched' WHERE dir=?", (row["dir"],))
+        if len(fetched) == 12:
+            camp.stop.set()
+
+    monkeypatch.setattr(camp, "list_field", list_field)
+    monkeypatch.setattr(camp, "fetch_visit", fetch)
+    threads = [threading.Thread(target=camp.fetcher, args=(k,)) for k in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert sorted(listed) == list(range(6))
+    assert len(fetched) == len(set(fetched)) == 12
+    assert not camp.claimed_visits and not camp.claimed_fields
+
+
+def test_fetch_visit_downloads_both_bands_and_asks_skybot_once(tmp_path, monkeypatch):
+    from neowise import cli as wcli, download
+    from neowise.query import FrameInfo
+    camp = C.Campaign(tmp_path / "camp", C.Settings())
+    camp.active.set()
+    monkeypatch.setattr(camp, "_sleep", lambda s: None)
+    camp.db.execute("INSERT INTO fields (id, ra, dec, ord, status) VALUES (1, 10, 0, 0, 'listed')")
+    frames = [FrameInfo("allsky", "01000a", "0a", k + 1, 3, 55300.0 + 0.1 * k, 10.0, 0.0, 18.0, 10, 90.0, 90.0)
+              for k in range(6)]
+    d3 = camp._visit_dir(10, 0, 3, frames[0].mjd)
+    d4 = camp._visit_dir(10, 0, 4, frames[0].mjd)
+    (d3.parent / ".frames").mkdir(parents=True)
+    (d3.parent / ".frames" / f"{d3.name}.json").write_text(json.dumps([f.to_dict() for f in frames]))
+    camp.db.execute("INSERT INTO visits (dir, field_id, mjd, status, redo) VALUES (?, 1, ?, 'listed', 0)",
+                    (str(d3), frames[0].mjd))
+    camp.db.commit()
+    lost3, lost4 = frames[1].frame_id, frames[3].frame_id  # the archive lacks a W3 frame and another's W4 twin
+    missing = {(3, lost3), (4, lost4)}
+    calls = []
+
+    def fake_download(frs, out, center=None, size_deg=None, workers=4, log=None):
+        calls.append((frs[0].band, workers, len(frs)))
+        Path(out).mkdir(parents=True, exist_ok=True)
+        for f in frs:
+            if (f.band, f.frame_id) not in missing:
+                for kind in ("int", "unc", "msk"):
+                    (Path(out) / f"{f.frame_id}-w{f.band}-{kind}-1b.fits.gz").write_bytes(b"x")
+        for f in frs:
+            if (f.band, f.frame_id) in missing:
+                raise RuntimeError(f"GET https://x/{f.frame_id}-w{f.band}-int-1b.fits failed: HTTP Error 404")
+        return Path(out)
+
+    known_calls = []
+
+    def fake_known(d, center, size, band, max_v, skybot=None):
+        known_calls.append((band, id(skybot)))
+        (Path(d) / "known.json").write_text("{}")
+
+    monkeypatch.setattr(download, "download_visit", fake_download)
+    monkeypatch.setattr(wcli, "_known", fake_known)
+    camp.fetch_visit(camp.sql("SELECT * FROM visits")[0])
+    assert calls[0][:2] == (3, 2) and calls[1][:2] == (4, 2)  # both bands at once, 2 connections each
+    assert not any(d3.glob(f"{lost3}-*")) and not any(d4.glob(f"{lost3}-*"))  # its W4 twin removed too
+    assert not any(d4.glob(f"{lost4}-*")) and len(list(d3.glob(f"{lost4}-*"))) == 3  # only W4 lacks it
+    assert len(list(d3.glob("*-int-*"))) == 5 and len(list(d4.glob("*-int-*"))) == 4
+    assert [b for b, _ in known_calls] == [3, 4] and known_calls[0][1] == known_calls[1][1]  # one cache
+    assert tuple(camp.sql("SELECT status, w4 FROM visits")[0]) == ("fetched", 1)
+
+
+def test_known_objects_share_skybot_answers_between_bands(monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from astropy.wcs import WCS
+    from neowise import known
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.crval = [10.0, 0.0]
+    w.wcs.crpix = [50, 50]
+    w.wcs.cdelt = [-0.001, 0.001]
+    asked = []
+
+    def cone(mjd, ra, dec, radius, loc="500"):
+        asked.append(mjd)
+        return [{"num": "1", "name": "Ceres", "class": "MB>Middle", "ra_deg": 10.0 + (mjd - 55300) * 0.01,
+                 "dec_deg": 0.0, "dist_au": 2.0, "v_mag": 15.0, "err_arcsec": 0.1}]
+
+    monkeypatch.setattr(known, "skybot_cone", cone)
+
+    def seq():
+        frames = [SimpleNamespace(mjd=55300.0 + k * 0.1, header={}, wcs=w, shape=(100, 100),
+                                  bad=np.zeros((100, 100), bool), magzp=None) for k in range(4)]
+        return SimpleNamespace(frames=frames, n_frames=4)
+
+    cache = {}
+    a = known.known_objects(seq(), (10.0, 0.0), 0.5, band=3, skybot=cache)
+    b = known.known_objects(seq(), (10.0, 0.0), 0.5, band=4, skybot=cache)
+    assert len(asked) == 4  # W4 used W3's answers
+    pos = [[(f["ra_deg"], f["dec_deg"], f["x"], f["y"]) for f in d["asteroids"][0]["frames"]] for d in (a, b)]
+    assert pos[0] == pos[1] and len(pos[0]) == 4
+    assert a["magnitude"].startswith("W3") and b["magnitude"].startswith("W4")
+
+
+def test_orbit_columns_prefer_the_best_informed_fit():
+    s = lambda a, p: {"a": {"p50": a}, "e": {"p50": 0.1}, "i": {"p50": 5.0}, "r_helio": {"p50": 2.5}, "p_neo": p}
+    assert C.orbit_columns({}) == (None,) * 7
+    det = {"orbit": {"flat": s(2.0, 0.6), "flat+thermal": s(2.4, 0.3), "population+thermal": s(2.6, 0.02)}}
+    assert C.orbit_columns(det) == ("population+thermal", 2.6, 0.1, 5.0, 2.5, 0.02, 0.3)
+    assert C.orbit_columns({"orbit": {"flat": s(2.0, 0.6)}})[0] == "flat"
+
+
+def test_search_runs_the_orbit_step_after_the_gate(tmp_path, monkeypatch):
+    camp = _campaign(tmp_path)
+    ran = []
+    monkeypatch.setattr(camp, "_run", lambda w, args, log, env: ran.append(args[2:4]) or 0)
+    monkeypatch.setattr(camp, "record", lambda *a, **k: None)
+    camp.search_visit(0, str(tmp_path / "v"))
+    assert [r[1] for r in ran] == ["detect", "review", "gate", "orbit", "sheets"]
+    ran.clear()
+    camp.search_visit(0, str(tmp_path / "v"), redo=True)
+    assert [r[1] for r in ran] == ["gate", "orbit", "sheets"]
+

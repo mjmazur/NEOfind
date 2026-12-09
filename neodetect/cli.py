@@ -141,6 +141,8 @@ def cmd_detect(args) -> int:
     from .evaluate import truth_eval
     from .io import load_sequence
 
+    import time
+    t_start = time.time()
     inputs = args.inputs if len(args.inputs) > 1 else args.inputs[0]
     seq = load_sequence(inputs)
     cfg = _config(args)
@@ -160,10 +162,12 @@ def cmd_detect(args) -> int:
         mode = args.null_mode or "per-visit"
         c = doc["config"]  # thresholds as resolved for this instrument
         base = {"3": c["detect_threshold_3"], "4": c["detect_threshold_4"], "5+": c["detect_threshold"]}
+        t_null = time.time()
         cal = nullcal.self_calibrate(seq, cfg, n=n_null, ratios=ratios, log=log, mode=mode,
                                      base=base, floor=band_cal.get("floor"))
         nullcal.apply(doc["detections"], cal["thresholds"], cal["veto_sites"])
         doc["null_calibration"] = cal
+        doc["stats"]["null_s"] = time.time() - t_null  # the scrambled copies (stats["timing"]: the real search)
     from .io import band_calibration
     rule = (band_calibration(seq.frames[0], joint=bool(doc["stats"].get("joint"))) or {}).get("confirm")
     if rule:  # short tracks below the band's minimum, confirmed in a companion band
@@ -185,6 +189,7 @@ def cmd_detect(args) -> int:
     from . import review
     review.classify(doc, seq.known or seq.truth)
     review.attach_verdicts(doc, review.load_verdicts(out.parent))
+    doc["stats"]["detect_s"] = time.time() - t_start  # the whole step: loading, the search, the null calibration
     out.write_text(json.dumps(doc, indent=1))
     _print_detections(doc)
     if seq.truth:

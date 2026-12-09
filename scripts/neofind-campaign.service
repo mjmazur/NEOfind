@@ -19,7 +19,7 @@ After=network-online.target
 [Service]
 WorkingDirectory=%h/source/NEOfind
 Environment=PYTHONUNBUFFERED=1
-ExecStart=%h/source/NEOfind/.venv/bin/python -m neowise campaign run %h/neofind/campaign_w3w4 --lat-max 10 --wide-share 0.25 --automate-now
+ExecStart=%h/source/NEOfind/.venv/bin/python -m neowise campaign run %h/neofind/campaign_w3w4 --lat-max 10 --wide-share 0.83 --automate-now
 StandardOutput=append:%h/neofind/campaign_w3w4.out
 StandardError=inherit
 Restart=on-failure

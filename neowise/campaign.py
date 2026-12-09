@@ -2,11 +2,12 @@
 
 ``neowise campaign run OUT`` tiles a band of ecliptic latitude (``--lat-max``,
 default 10 deg; 90 = the whole sky) with square fields, lists each field's
-W3 visits, fetches each with its W4 twin (the same exposures) and searches
+W3 visits, fetches each with its W4 twin (the same exposures; ``--fetchers``
+visits at a time, both bands together, one SkyBoT query per epoch) and searches
 it: ``neodetect detect`` (the joint W3 + W4 matched filter; W3 alone when a
 visit has no W4), ``neodetect review --list`` (catalogue match), the W4
-gate (``w4_gate``) and blind cutout sheets of every detection
-(``blind_sheets``). Fields are worked in a fixed random order, so the first
+gate (``w4_gate``), ``neowise orbit`` and blind cutout sheets of every
+detection (``blind_sheets``). Fields are worked in a fixed random order, so the first
 N visits (``--max-visits``: a test batch) are a fair sample of the rest and
 the projection in ``campaign status`` holds; rerunning with a larger
 ``--lat-max`` adds the extra fields after the ones already there.
@@ -27,6 +28,17 @@ W4 is scored afterwards: each track's score in the W4 frames
 205 catalogued asteroids, for none of 101 null candidates). Visits without
 W4 (frames missing from the archive) are searched in W3 alone (``no-w4``).
 The review is blind: every detection goes on it, catalogued or not.
+The gate also saves each track's W4 photometry (``w4_phot``), whose ratio
+to the W3 flux is the thermal colour.
+
+**Orbits.** Before the FITS go, ``neowise orbit`` (``orbit.orbit_visit``)
+saves each frame's spacecraft position and each detection's per-frame
+astrometry in ``detections.json``, and fits ranging orbits (flat and
+population priors, each with and without the W3/W4 thermal constraint);
+the best-informed one's a, e, i, heliocentric distance and P(NEO) go in the
+candidates table. The population prior is ``OUT/orbit_prior.json``
+(``neowise orbit-prior OUT``); without it, flat only. Catalogued
+detections are fitted too, as a running check against their real orbits.
 
 **Schedule and control.** Work happens only inside ``--hours`` (default
 10-17) in the time zone ``--tz`` (default America/Toronto; the machine's clock
@@ -60,6 +72,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -67,6 +80,7 @@ from typing import Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import numpy as np
+from .orbit import PRIOR_NAME
 
 W4_MIN_SCORE = 3.0
 REVIEWABLE = ("suspect", "near-known", "unchecked")
@@ -112,10 +126,67 @@ def connect(out) -> sqlite3.Connection:
         if col not in have:
             db.execute(f"ALTER TABLE visits ADD COLUMN {col} {decl}")
     have = {r[1] for r in db.execute("PRAGMA table_info(candidates)")}
-    for col in ("known_name TEXT", "arc_arcsec REAL", "span_hours REAL"):
+    for col in ("known_name TEXT", "arc_arcsec REAL", "span_hours REAL", "orb_variant TEXT", "orb_a REAL",
+                "orb_e REAL", "orb_i REAL", "orb_rh REAL", "p_neo REAL", "p_neo_flat REAL", "grp INTEGER",
+                "reviewers TEXT", "disputed INTEGER DEFAULT 0", "p_real REAL", "known_v REAL"):
         if col.split()[0] not in have:
             db.execute(f"ALTER TABLE candidates ADD COLUMN {col}")
+    db.execute("CREATE INDEX IF NOT EXISTS candidates_grp ON candidates (grp)")
+    # every reviewer's verdict on a detection (``reviewer``); candidates.verdict is their combination
+    db.execute("CREATE TABLE IF NOT EXISTS reviews (cid INTEGER, reviewer TEXT, verdict TEXT, note TEXT, at TEXT, "
+               "PRIMARY KEY (cid, reviewer))")
+    db.execute("CREATE INDEX IF NOT EXISTS reviews_reviewer ON reviews (reviewer)")
+    db.commit()
     return db
+
+
+def fit_repeats(db, grps, prior=None, lock=None, log=print) -> int:
+    """One orbit from every detection of each object in ``grps`` (the
+    ``grp`` ids of :mod:`neowise.repeats`; ``orbit.orbit_group``), into the
+    members' detections.json and orbit columns; how many fitted."""
+    from contextlib import nullcontext
+    from . import orbit as O
+    lock = lock or nullcontext()
+    n = 0
+    for g in sorted(x for x in grps if x is not None):
+        with lock:
+            members = [(r["visit_dir"], r["det"]) for r in
+                       db.execute("SELECT visit_dir, det FROM candidates WHERE grp=? ORDER BY id", (g,))]
+        if len(members) < 2:
+            continue
+        try:
+            fit = O.orbit_group(members, prior, log=log)
+        except Exception as e:  # one object's failure costs only its joint orbit
+            log(f"orbit of repeats {g}: {e!r}")
+            continue
+        if fit is None:
+            continue
+        cols = orbit_columns({"orbit": fit})
+        with lock, db:
+            db.executemany("UPDATE candidates SET orb_variant=?, orb_a=?, orb_e=?, orb_i=?, orb_rh=?, p_neo=?, "
+                           "p_neo_flat=? WHERE visit_dir=? AND det=?",
+                           [(*cols, vd, i) for vd, i in fit["group"]["members"]])
+        n += 1
+    return n
+
+
+ORBIT_VARIANTS = ("population+thermal", "population", "flat+thermal", "flat")
+
+
+def orbit_columns(det: dict) -> tuple:
+    """(variant, a, e, i, heliocentric distance, P(NEO), P(NEO) under the
+    flat prior) from a detection's ``orbit`` summary (``neowise orbit``):
+    medians of the best-informed variant; Nones without one. P(NEO) under
+    the flat prior is kept too: the population prior pulls unusual orbits
+    toward the main belt."""
+    o = det.get("orbit") or {}
+    v = next((k for k in ORBIT_VARIANTS if "a" in (o.get(k) or {})), None)
+    if v is None:
+        return (None,) * 7
+    s = o[v]
+    flat = o.get("flat+thermal") if "a" in (o.get("flat+thermal") or {}) else o.get("flat") or {}
+    return (v, s["a"]["p50"], s["e"]["p50"], s["i"]["p50"], (s.get("r_helio") or {}).get("p50"),
+            s.get("p_neo"), flat.get("p_neo"))
 
 
 def arc(det: dict):
@@ -158,6 +229,49 @@ def known_name(det: dict):
     if not name:
         return None
     return f"{name} ({num})" if num and str(num) != str(name) else str(name)
+
+
+def known_v(asteroids: list, det: dict):
+    """SkyBoT's predicted V of the catalogued asteroid a detection is (the
+    median over the visit's frames, as in ``known.json``), or None."""
+    kid, name = det.get("known_id"), det.get("known")
+    if not name and kid is None:
+        return None
+    for a in asteroids:
+        if (kid is not None and str(a.get("id")) == str(kid)) or (not kid and a.get("name") == name):
+            v = a.get("v_mag")
+            return float(v) if v is not None and math.isfinite(v) else None
+    return None
+
+
+def fill_known_v(db, visit_dir: str = None) -> int:
+    """``known_v``: the predicted V of the catalogued detections, from their
+    visits' known.json (SkyBoT; nothing is queried). ``visit_dir``: redo that
+    visit's; else fill those without one. How many were given one."""
+    if visit_dir is None:
+        rows = db.execute("SELECT id, visit_dir, det FROM candidates WHERE status='known' AND known_v IS NULL").fetchall()
+    else:
+        rows = db.execute("SELECT id, visit_dir, det FROM candidates WHERE visit_dir=?", (visit_dir,)).fetchall()
+    docs, todo = {}, []
+    for r in sorted(rows, key=lambda r: r["visit_dir"]):
+        vd = r["visit_dir"]
+        if vd not in docs:
+            docs.clear()  # one visit's at a time: a detections.json can be a few MB
+            try:
+                dets = json.loads((Path(vd) / "detections.json").read_text())["detections"]
+            except (OSError, ValueError, KeyError):
+                dets = []
+            try:
+                ast = json.loads((Path(vd) / "known.json").read_text()).get("asteroids", [])
+            except (OSError, ValueError):
+                ast = []
+            docs[vd] = (dets, ast)
+        dets, ast = docs[vd]
+        d = dets[r["det"]] if r["det"] < len(dets) else {}
+        todo.append((known_v(ast, d) if d.get("status") == "known" else None, r["id"]))
+    with db:
+        db.executemany("UPDATE candidates SET known_v=? WHERE id=?", todo)
+    return sum(v is not None for v, _ in todo)
 
 
 def fill_known_names(db) -> int:
@@ -238,15 +352,19 @@ def w4_gate(visit_dir, min_score: float = W4_MIN_SCORE, log=print) -> dict:
     """Score each detection's track in the W4 twin and record
     ``w4_score`` and ``w4_gate`` ("pass", "fail" or "no-w4") on it, in the
     visit's ``detections.json``; counts per gate value."""
-    from neodetect.confirm import companion_dir, forced_scores
+    from neodetect.confirm import companion_dir, forced_photometry
     path = Path(visit_dir) / "detections.json"
     doc = json.loads(path.read_text())
     rows = [d for d in doc["detections"] if d["detected"]]
     comp = companion_dir(str(visit_dir), "4")
-    todo = [d for d in rows if d.get("confirm_score") is None]
-    scores = forced_scores(comp, todo) if comp is not None and todo else [None] * len(todo)
-    for d, s in zip(todo, scores):
-        d["w4_score"] = s
+    # W4 photometry along every track (its flux against W3's is the thermal
+    # colour, for ``orbit``); the score only where not already scored
+    phot = forced_photometry(comp, rows) if comp is not None and rows else [None] * len(rows)
+    for d, p in zip(rows, phot):
+        if d.get("confirm_score") is None:
+            d["w4_score"] = None if p is None else p["score"]
+        if p is not None:
+            d["w4_phot"] = {k: v for k, v in p.items() if k != "score"}
     for d in rows:
         if d.get("confirm_score") is not None:  # already scored in W4 (short-track confirmation)
             d["w4_score"] = d["confirm_score"]
@@ -380,6 +498,7 @@ class Settings:
     w4_min: float = W4_MIN_SCORE
     keep_fits: bool = False
     prefetch: int = 4
+    fetchers: int = 3  # visits downloaded at a time (each over 4 connections to IRSA)
     max_attempts: int = 3
     automate: str = ""  # "wait" / "now": the controller's SLAVEMSGs decide, not --hours (automate.py)
     udp_port: int = 17633
@@ -414,6 +533,11 @@ class Campaign:
         self.max_visits: Optional[int] = None
         self._active_since: Optional[float] = None
         self.gate = None  # automate.SlaveGate, with --automate / --automate-now
+        # Taken by a fetcher (under self.lock): visit dirs being fetched,
+        # field ids being listed. In memory only: after a crash they are
+        # simply 'listed' / 'pending' again.
+        self.claimed_visits: set = set()
+        self.claimed_fields: set = set()
 
     # ---- bookkeeping
     def log(self, msg: str) -> None:
@@ -505,8 +629,8 @@ class Campaign:
                 raise
             except Exception as e:  # network
                 if attempt + 1 == tries:
-                    raise _GaveUp(f"{what}: gave up after {tries} tries ({str(e)[:160]})")
-                self.log(f"{what} failed ({str(e)[:160]}); retrying in {wait / 60:g} min")
+                    raise _GaveUp(f"{what}: gave up after {tries} tries ({_brief(e)})")
+                self.log(f"{what} failed ({_brief(e)}); retrying in {wait / 60:g} min")
                 self._sleep(wait)
 
     def list_field(self, f) -> int:
@@ -530,46 +654,69 @@ class Campaign:
         return len(visits)
 
     def fetch_visit(self, row) -> None:
-        """Download the W3 visit, its W4 twin and both known.json."""
+        """Download the W3 visit and its W4 twin together (2 connections
+        each), then both known.json from one set of SkyBoT queries."""
         from .cli import _known
-        from .download import download_visit
-        from .query import FrameInfo
+        from .query import IRSA, FrameInfo
+        t0 = time.time()
         d3 = Path(row["dir"])
         frames = [FrameInfo(**x) for x in json.loads((d3.parent / ".frames" / f"{d3.name}.json").read_text())]
         ra, dec = self.sql("SELECT ra, dec FROM fields WHERE id=?", (row["field_id"],))[0]
-        have_w4 = 0
-        for band in (3, 4):  # W4: the twins of the W3 frames kept
-            fr = frames if band == 3 else [FrameInfo(**{**f.__dict__, "band": 4}) for f in frames]
-            d = d3 if band == 3 else self._visit_dir(ra, dec, 4, frames[0].mjd)
-            while not ((d / "known.json").exists() and _have_frames(d, fr)):
-                try:
-                    self._retrying(f"fetch {d}", lambda: self._download(fr, d, ra, dec, band, download_visit,
-                                                                          _known), tries=FETCH_TRIES, wait=120)
-                except _Missing as m:  # not in the archive (some W4 frames): drop it, go on
-                    if band == 3 and row["redo"]:  # it was there when the visit was searched: IRSA's hiccup
-                        raise _GaveUp(f"fetch {d}: {m.frame_id} not found (404), but it was searched with it")
-                    self.log(f"{d}: {m.frame_id} not in the archive (404), skipped")
-                    fr = [f for f in fr if f.frame_id != m.frame_id]
-                    if len(fr) < 3:
-                        break
-            if band == 3:
-                frames = fr
-            if band == 4 and (d / "known.json").exists():
-                have_w4 = 1
-        if not (d3 / "known.json").exists():
+        d4 = self._visit_dir(ra, dec, 4, frames[0].mjd)
+        fr3 = frames
+        fr4 = [FrameInfo(**{**f.__dict__, "band": 4}) for f in frames]  # the twins of the W3 frames kept
+        while len(fr3) >= 3 and not (_have_frames(d3, fr3) and (fr4 is None or _have_frames(d4, fr4))):
+            try:
+                self._retrying(f"fetch {d3}", lambda: self._download_bands(fr3, d3, fr4, d4, ra, dec),
+                               tries=FETCH_TRIES, wait=120)
+            except _Missing as m:  # not in the archive (some W4 frames): drop it, go on
+                if m.band == 3:
+                    if row["redo"]:  # it was there when the visit was searched: IRSA's hiccup
+                        raise _GaveUp(f"fetch {d3}: {m.frame_id} not found (404), but it was searched with it")
+                    self.log(f"{d3}: {m.frame_id} not in the archive (404), skipped")
+                    fr3 = [f for f in fr3 if f.frame_id != m.frame_id]
+                    if fr4 is not None:  # its W4 twin goes too (a frame's files are what a search uses)
+                        fr4 = [f for f in fr4 if f.frame_id != m.frame_id]
+                        for p in d4.glob(f"{m.frame_id}-w4-*"):
+                            p.unlink()
+                else:
+                    self.log(f"{d4}: {m.frame_id} not in the archive (404), skipped")
+                    fr4 = [f for f in fr4 if f.frame_id != m.frame_id]
+                if fr4 is not None and len(fr4) < 3:
+                    fr4 = None  # no W4 twin worth having
+        if len(fr3) < 3:
             raise RuntimeError("W3 frames not available")
+        skybot = {}  # the same exposures in both bands: SkyBoT once per epoch
+        for band, d in ((3, d3), (4, d4)) if fr4 is not None else ((3, d3),):
+            if not (d / "known.json").exists():
+                try:
+                    self._retrying(f"known objects {d}", lambda: _known(d, (ra, dec), self.s.size, band, None,
+                                                                        skybot=skybot), tries=FETCH_TRIES, wait=120)
+                except _GaveUp as e:
+                    raise _CatalogueGaveUp(str(e)) from None
+        have_w4 = int(fr4 is not None and (d4 / "known.json").exists())
         self.sql("UPDATE visits SET status='fetched', w4=?, updated=? WHERE dir=?", (have_w4, _now(), str(d3)))
+        st = IRSA.snapshot()
+        self.log(f"{d3}: fetched in {time.time() - t0:.0f} s; IRSA so far: {st['requests']} requests, "
+                 f"{st['refused']} refused ({100 * st['refused'] / max(st['requests'], 1):.0f}%), "
+                 f"{st['limit']} at once allowed, {st['in_flight']} in flight")
 
-    def _download(self, fr, d, ra, dec, band, download_visit, _known):
-        try:
-            download_visit(fr, d, center=(ra, dec), size_deg=self.s.size)  # skips files present
-        except Exception as e:
+    def _download_bands(self, fr3, d3, fr4, d4, ra, dec):
+        """One try at both bands' files (present files are skipped); a frame
+        the archive doesn't have raises _Missing, W3's first."""
+        from .download import download_visit
+        jobs = [(3, fr3, d3)] + ([(4, fr4, d4)] if fr4 is not None else [])
+        with ThreadPoolExecutor(len(jobs)) as ex:
+            futs = [(band, fr, ex.submit(download_visit, fr, d, center=(ra, dec), size_deg=self.s.size,
+                                         workers=4 // len(jobs)))
+                    for band, fr, d in jobs]
+        errors = [(band, fr, f.exception()) for band, fr, f in futs if f.exception() is not None]
+        for band, fr, e in errors:
             for f in fr:
                 if "404" in str(e) and f.frame_id in str(e):
-                    raise _Missing(f.frame_id)
-            raise
-        if not (d / "known.json").exists():
-            _known(d, (ra, dec), self.s.size, band, None)
+                    raise _Missing(f.frame_id, band)
+        if errors:
+            raise errors[0][2]
 
     def _wide(self, col="elat") -> str:
         """SQL: a field beyond the near band (fields of --fields, no
@@ -585,8 +732,10 @@ class Campaign:
                                   "FROM visits v JOIN fields f ON f.id=v.field_id WHERE v.status='done' "
                                   "AND v.searched_at >= ? AND v.seconds IS NOT NULL GROUP BY 1", (since,)):
             secs[w], n[w] = sec, k
+        claimed = sorted(self.claimed_visits)
         for w, k in self.sql(f"SELECT {self._wide('f.elat')}, COUNT(*) FROM visits v JOIN fields f "
-                             "ON f.id=v.field_id WHERE v.status IN ('fetched','searching') AND v.redo=0 GROUP BY 1"):
+                             "ON f.id=v.field_id WHERE (v.status IN ('fetched','searching') "
+                             f"OR v.dir IN ({','.join('?' * len(claimed))})) AND v.redo=0 GROUP BY 1", claimed):
             fly[w] = k
         mean = (secs[0] + secs[1]) / (n[0] + n[1]) if n[0] + n[1] else 600.0
         return {("wide" if w else "near"): secs[w] + fly[w] * (secs[w] / n[w] if n[w] else mean) for w in (0, 1)}
@@ -608,25 +757,41 @@ class Campaign:
         left); visits to redo first. ``full``: only those."""
         band = self.next_band()
         rows, field = [], None
+        cv, cf = sorted(self.claimed_visits), sorted(self.claimed_fields)
         for b in [band, {"near": "wide", "wide": "near"}[band]] if band else [None]:
             cond = "1" if b is None else self._wide() if b == "wide" else f"NOT {self._wide()}"
             rows = self.sql("SELECT * FROM visits WHERE status='listed' AND COALESCE(fetch_after, 0) <= ?"
                             + (" AND redo=1" if full else "")
+                            + f" AND dir NOT IN ({','.join('?' * len(cv))})"
                             + f" AND (redo=1 OR field_id IN (SELECT id FROM fields WHERE {cond}))"
                             + " ORDER BY redo DESC, (SELECT ord FROM fields WHERE id=field_id), mjd LIMIT 1",
-                            (time.time(),))
+                            (time.time(), *cv))
             if rows or full:
                 break
-            f = self.sql(f"SELECT * FROM fields WHERE status='pending' AND {cond} ORDER BY ord LIMIT 1")
+            f = self.sql(f"SELECT * FROM fields WHERE status='pending' AND {cond} "
+                         f"AND id NOT IN ({','.join('?' * len(cf))}) ORDER BY ord LIMIT 1", cf)
             if f:
                 field = f[0]
                 break
         return rows, field
 
-    def fetcher(self) -> None:
-        """Keep ``prefetch`` visits fetched ahead of the searches. A visit
-        whose downloads keep failing is put back in the queue for an hour
-        and the next one fetched instead."""
+    def claim(self, full: bool = False):
+        """``pick``, and take what it picked so no other fetcher does:
+        (visit row or None, field row or None)."""
+        with self.lock:
+            rows, field = self.pick(full)
+            if rows:
+                self.claimed_visits.add(rows[0]["dir"])
+                return rows[0], None
+            if field is not None:
+                self.claimed_fields.add(field["id"])
+            return None, field
+
+    def fetcher(self, k: int = 0) -> None:
+        """Keep ``prefetch`` visits fetched ahead of the searches; the
+        ``fetchers`` fetcher threads each download a different visit (or
+        list a different field). A visit whose downloads keep failing is
+        put back in the queue for an hour and the next one fetched instead."""
         put_back = 0  # visits in a row
         while not self.stop.is_set():
             try:
@@ -634,34 +799,45 @@ class Campaign:
                 if self._count("SELECT COUNT(*) FROM visits WHERE status='fetched'") >= self.s.prefetch:
                     self._sleep(5)
                     continue
-                full = self.max_visits is not None and (self.visits_processed() + self._count(
-                    "SELECT COUNT(*) FROM visits WHERE status IN ('fetched','searching') AND redo=0")) >= self.max_visits
-                rows, field = self.pick(full)
-                if full and not rows:
+                full = self.max_visits is not None and (
+                    self.visits_processed() + len(self.claimed_visits) + self._count(
+                        "SELECT COUNT(*) FROM visits WHERE status IN ('fetched','searching') AND redo=0")
+                ) >= self.max_visits
+                row, field = self.claim(full)
+                if full and row is None:
                     self._sleep(10)
                     continue
-                if rows:
+                if row is not None:
                     try:
-                        self.fetch_visit(rows[0])
+                        self.fetch_visit(row)
                         put_back = 0
                     except Interrupted:
                         raise
                     except _GaveUp as e:
+                        self.put_back(row, e)
+                        if isinstance(e, _CatalogueGaveUp):  # SkyBoT, not the archive: no reason to pause
+                            continue
                         put_back += 1
-                        self.put_back(rows[0], e)
                         if put_back >= OUTAGE_DEFERS:
-                            self.log(f"{put_back} visits in a row failed to download: the archive seems down, "
-                                     "waiting 10 min")
+                            self.log(f"fetcher {k}: {put_back} visits in a row failed to download: "
+                                     "the archive seems down, waiting 10 min")
                             self._sleep(600)
                     except Exception as e:
-                        self.log(f"fetch {rows[0]['dir']} failed: {e}")
+                        self.log(f"fetch {row['dir']} failed: {e}")
                         self.sql("UPDATE visits SET status='failed', error=?, updated=? WHERE dir=?",
-                                 (f"fetch: {e}"[:500], _now(), rows[0]["dir"]))
+                                 (f"fetch: {e}"[:500], _now(), row["dir"]))
+                    finally:
+                        with self.lock:
+                            self.claimed_visits.discard(row["dir"])
                     continue
                 if field is None:
                     self._sleep(30)  # everything listed and fetched
                     continue
-                n = self.list_field(field)
+                try:
+                    n = self.list_field(field)
+                finally:
+                    with self.lock:
+                        self.claimed_fields.discard(field["id"])
                 lat = f" (ecliptic lat {field['elat']})" if field["elat"] is not None else ""
                 self.log(f"field {field['ra']} {field['dec']}{lat}: {n} visit(s)")
             except Interrupted:
@@ -727,6 +903,9 @@ class Campaign:
                              "--stack-rate-max", str(self.s.stack_rate_max)]),
             ("review", py + ["neodetect", "review", d, "--list", "--no-interactive"]),
             ("gate", py + ["neowise", "gate", d, "--min-score", str(self.s.w4_min)]),
+            # before the FITS go: per-frame astrometry, spacecraft positions, orbits
+            ("orbit", py + ["neowise", "orbit", d]
+             + (["--prior", str(self.out / PRIOR_NAME)] if (self.out / PRIOR_NAME).exists() else [])),
             ("sheets", py + ["neowise", "sheets", d]),
         ]
         if redo:
@@ -749,25 +928,57 @@ class Campaign:
                 near = f"{nk['name']} {nk['sep_arcsec']}\"" if nk else None
                 self.db.execute(
                     "INSERT INTO candidates (visit_dir, det, status, gate, w4_score, score, n_frames, ra, dec, "
-                    "t_ref, rate, pa, mag, near, sheet, known_name, arc_arcsec, span_hours) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "t_ref, rate, pa, mag, near, sheet, known_name, arc_arcsec, span_hours, "
+                    "orb_variant, orb_a, orb_e, orb_i, orb_rh, p_neo, p_neo_flat) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT (visit_dir, det) DO UPDATE SET status=excluded.status, gate=excluded.gate, "
                     "w4_score=excluded.w4_score, score=excluded.score, near=excluded.near, sheet=excluded.sheet, "
-                    "known_name=excluded.known_name, arc_arcsec=excluded.arc_arcsec, span_hours=excluded.span_hours",
+                    "known_name=excluded.known_name, arc_arcsec=excluded.arc_arcsec, span_hours=excluded.span_hours, "
+                    "orb_variant=COALESCE(excluded.orb_variant, orb_variant), orb_a=COALESCE(excluded.orb_a, orb_a), "
+                    "orb_e=COALESCE(excluded.orb_e, orb_e), orb_i=COALESCE(excluded.orb_i, orb_i), "
+                    "orb_rh=COALESCE(excluded.orb_rh, orb_rh), p_neo=COALESCE(excluded.p_neo, p_neo), "
+                    "p_neo_flat=COALESCE(excluded.p_neo_flat, p_neo_flat)",
                     (d, i, x.get("status"), x.get("w4_gate"), x.get("w4_score"), x["score"], x["n_frames_used"],
                      x["ra_deg"], x["dec_deg"], x["t_ref_mjd"], x["rate_deg_day"], x["pa_deg"], x.get("mag"),
-                     near, str(Path(d) / BLIND_DIR / f"det{i:03d}.png"), known_name(x) or "", *arc(x)))
+                     near, str(Path(d) / BLIND_DIR / f"det{i:03d}.png"), known_name(x) or "", *arc(x),
+                     *orbit_columns(x)))
             self.db.execute("UPDATE visits SET status='done', detected=?, known=?, n_candidates=?, "
                             "seconds=COALESCE(?, seconds), searched_at=COALESCE(searched_at, ?), error=NULL, "
                             "updated=?, redo=0 WHERE dir=?",
                             (len(found), sum(x.get("status") == "known" for _, x in found), len(cands),
                              None if redo else seconds, None if redo else time.time(), _now(), d))
+        with self.lock:
+            fill_known_v(self.db, d)
+        self.group_repeats(d)
         if not self.s.keep_fits:  # W3 FITS stay for the ADES report until the review settles it
             self.delete_fits(d, ("3", "4") if not cands else ("4",))
         sus = [i for i, x in cands if x.get("status") == "suspect" and x.get("w4_gate") in ("pass", "no-w4")]
         self.log(f"{d}: done in {seconds / 60:.1f} min, {len(found)} detected "
                  f"({sum(x.get('status') == 'known' for _, x in found)} known), "
                  f"{len(cands)} to classify, suspects for review {sus}")
+
+    def group_repeats(self, d: str) -> None:
+        """Group this visit's detections with their repeats in other visits
+        (``repeats``), and fit one orbit to each object found more than
+        once (again for a visit searched again: its own fits replaced the
+        joint ones)."""
+        from . import repeats
+        from .orbit import load_prior
+        try:
+            with self.lock:
+                changed = repeats.assign(self.db)
+                changed |= {r[0] for r in self.db.execute(
+                    "SELECT grp FROM candidates WHERE visit_dir=? AND grp IS NOT NULL", (d,))}
+            if not changed:
+                return
+            p = self.out / PRIOR_NAME
+            mt = p.stat().st_mtime if p.exists() else None
+            if getattr(self, "_prior_mtime", "unset") != mt:
+                self._prior, self._prior_mtime = (load_prior(p) if mt else None), mt
+            n = fit_repeats(self.db, changed, self._prior, lock=self.lock, log=self.log)
+            self.log(f"{d}: repeats: {len(changed)} groups touched, {n} joint orbits")
+        except Exception as e:  # grouping is for the review and orbits; the visit is done regardless
+            self.log(f"{d}: repeats: {e!r}")
 
     def delete_fits(self, d: str, bands=("3", "4")) -> None:
         delete_fits(d, bands)
@@ -856,7 +1067,7 @@ class Campaign:
                 if self.s.automate else f"hours {self.s.hours}")
         self.log(f"campaign {self.out}: {self._count('SELECT COUNT(*) FROM fields')} fields, "
                  f"{self.visits_processed()} visits processed; {when}, {self.s.jobs} jobs, "
-                 f"GPU limit {self.s.gpu_limit:.0%}" + (f", stop after {max_visits} visits" if max_visits else "")
+                 f"GPU limit {self.s.gpu_limit:.0%}, {max(1, self.s.fetchers)} fetchers" + (f", stop after {max_visits} visits" if max_visits else "")
                  + (f"; {self.s.wide_share:.0%} of the time beyond ecliptic latitude {self.s.lat_max:g}"
                     if self.s.wide_share > 0 else ""))
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -866,7 +1077,8 @@ class Campaign:
             self.gate = SlaveGate(self.out, self.s.automate, self.s.udp_port, self.s.controller_ip,
                                   self.s.resume_delay * 60, log=self.log)
             self.gate.start()
-        threads = [threading.Thread(target=self.fetcher, name="fetcher", daemon=True)]
+        threads = [threading.Thread(target=self.fetcher, args=(k,), name=f"fetcher{k}", daemon=True)
+                   for k in range(max(1, self.s.fetchers))]
         threads += [threading.Thread(target=self.worker, args=(k,), name=f"worker{k}", daemon=True)
                     for k in range(self.s.jobs)]
         for t in threads:
@@ -900,6 +1112,13 @@ class Campaign:
                 and self._count("SELECT COUNT(*) FROM visits WHERE status IN ('listed','fetched','searching')") == 0)
 
 
+def _brief(e, n: int = 220) -> str:
+    """An error message cut to ``n`` characters keeping both ends (a failed
+    GET's long URL comes first, its HTTP status or reason last)."""
+    m = str(e)
+    return m if len(m) <= n else f"{m[:n - 80]} ... {m[-75:]}"
+
+
 def _have_frames(d: Path, frames) -> bool:
     """Every frame's int, unc and msk files are in ``d`` (a download cut
     short, by a stop or by giving up, leaves only some)."""
@@ -911,10 +1130,15 @@ class _GaveUp(RuntimeError):
     """Retried as many times as allowed."""
 
 
+class _CatalogueGaveUp(_GaveUp):
+    """SkyBoT (the known objects), not the image archive, kept failing."""
+
+
 class _Missing(Exception):
-    def __init__(self, frame_id):
+    def __init__(self, frame_id, band: int = 3):
         super().__init__(frame_id)
         self.frame_id = frame_id
+        self.band = band
 
 
 # ------------------------------------------------------------------ status
@@ -967,6 +1191,12 @@ def status_summary(out, db=None, lock=None) -> dict:
                                 "AND status IN ('listed','empty')")
             near_visits = {r[0]: r[1] for r in db.execute(
                 f"SELECT status, COUNT(*) FROM visits WHERE redo=0 AND {near} GROUP BY status")}
+            far = f"field_id IN (SELECT id FROM fields WHERE {wide})"  # the same for beyond the band
+            far_listed = bands["wide"]["fields_listed"]
+            far_listed_visits = q(f"SELECT COALESCE(SUM(n_visits),0) FROM fields WHERE {wide} "
+                                  "AND status IN ('listed','empty')")
+            far_visits = {r[0]: r[1] for r in db.execute(
+                f"SELECT status, COUNT(*) FROM visits WHERE redo=0 AND {far} GROUP BY status")}
     processed = visits.get("done", 0) + visits.get("failed", 0) + sum(redo.values())
     st = {"fields": fields, "visits": visits, "candidates": gates, "review": review, "put_back": put_back,
           "blind_sheets_pending": {"visits": sum(n for k, n in redo.items() if k != "failed"),
@@ -987,6 +1217,16 @@ def status_summary(out, db=None, lock=None) -> dict:
         if not settings.get("automate"):  # with --automate the hours aren't known in advance
             a, b = parse_hours(settings.get("hours", "10-17"))
             st["projected_days"] = round(remaining / rate / ((b - a) % 24 or 24), 1)
+        if bands and share > 0 and far_listed:  # beyond the band, at its share of the time
+            fvpf = far_listed_visits / far_listed
+            fleft = ((bands["wide"]["fields"] - far_listed) * fvpf
+                     + sum(far_visits.get(s, 0) for s in ("listed", "fetched", "searching")))
+            frate = processed / (active / 3600.0) * share
+            ftotal = bands["wide"]["fields"] * fvpf
+            st["wide_projection"] = {
+                "visits_per_field": round(fvpf, 2), "visits_per_active_hour": round(frate, 1),
+                "remaining_visits": int(round(fleft)), "projected_active_hours": round(fleft / frate),
+                "fraction_done": round(1 - fleft / ftotal, 4) if ftotal else None}
     return st
 
 
@@ -1054,6 +1294,11 @@ def print_status(out) -> None:
                 else f"~{st['projected_active_hours']} active hours")
         print(f"  {st['visits_per_active_hour']} visits per active hour, {st['visits_per_field']} visits per field; "
               f"~{st['remaining_visits']} visits left{' near the ecliptic' if b else ''}: {left}")
+    wp = st.get("wide_projection")
+    if wp:
+        print(f"  beyond the band: {wp['visits_per_active_hour']} visits per active hour, {wp['visits_per_field']} "
+              f"visits per field; ~{wp['remaining_visits']} visits left ({wp['fraction_done']:.1%} done): "
+              f"~{wp['projected_active_hours']} active hours")
 
 
 def _is_campaign(pid: int) -> bool:

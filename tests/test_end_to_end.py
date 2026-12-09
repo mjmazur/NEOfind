@@ -61,5 +61,8 @@ def test_scrambled_copy_sets_visit_thresholds(tmp_path):
     assert any(a.path != b.path for a, b in zip(copy.frames, seq.frames))
     cal = nullcal.self_calibrate(seq, DETECT, n=1)
     assert 5.0 <= cal["level"] < 9.0
+    (kept,) = cal["copy_detections"]  # the copy's (false) detections, for neowise.rank
+    assert sorted(d["score"] for d in kept)[::-1][:cal["rank"]] == cal["copy_top_scores"][0]
+    assert all(set(f) == set(nullcal.FRAME_KEYS) for d in kept for f in d["frames"])
     res = detect(seq, DETECT)
     assert nullcal.apply(res.detections, cal["thresholds"]) >= 3

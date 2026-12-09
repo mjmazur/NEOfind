@@ -19,12 +19,23 @@ detections not catalogued have a verdict, and after that if one is
 confirmed or likely. The Sky map and Plots tabs (``skymap``, ``plots``)
 show the results. The page also shows the campaign's state and can
 pause or resume it.
+
+Several reviewers can share it: each gives their initials in their own
+browser tab, and every verdict is kept with them (the ``reviews`` table;
+``review.json`` and the exports name them too). The first verdict on a
+detection takes it off everyone's list; a detection on someone's screen
+is held for them (``CLAIM_S``) so another tab gets a different one. Two
+verdicts given at about the same time are combined (``_combine``): a
+confirmation wins, and if they differ the detection is "disputed" (its
+own tab). The Reviewers tab, and the reviewer filter on the result tabs
+and the sky map, show who found what.
 """
 
 import csv
 import json
 import re
 import threading
+import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,25 +45,67 @@ from . import campaign as C
 
 BLIND = f"sheet LIKE '%/{C.BLIND_DIR}/%'"  # visits searched before the review was blind wait for theirs
 VIEWS = {
-    "todo": f"verdict IS NULL AND {BLIND}",
+    # one detection per object found more than once (``repeats``): its
+    # strongest still waiting; none once any of them has a verdict
+    "all": f"verdict IS NULL AND {BLIND} AND (grp IS NULL OR (id = (SELECT r.id FROM candidates r WHERE "
+            f"r.grp=candidates.grp AND r.verdict IS NULL AND r.{BLIND} ORDER BY r.score DESC, r.id LIMIT 1) "
+            f"AND NOT EXISTS (SELECT 1 FROM candidates r WHERE r.grp=candidates.grp AND r.verdict IS NOT NULL)))",
     "confirmed": "verdict='confirmed'",
     "likely": "verdict='likely'",
     "notcat": "verdict IN ('confirmed','likely') AND COALESCE(status, '') != 'known'",  # possible discoveries
     "rejected": "verdict='rejected'",
     "results": "verdict IS NOT NULL",
+    "disputed": "disputed=1",  # reviewers disagree
 }
 VERDICTS = ("confirmed", "likely", "rejected")
+CATALOGUED_LIKELY = "confirmed"  # what "likely" on a catalogued asteroid is recorded as
+AUTO_CONFIRM_SCORE = 50.0  # catalogued detections scoring above this are confirmed without review
+AUTO_CONFIRM_NOTE = f"auto: catalogued, score > {AUTO_CONFIRM_SCORE:g}"
 SHUFFLE = "(id * 2654435761) % 4294967296"  # a fixed random order, not grouped by visit or score
-ORDER = {"todo": SHUFFLE, "results": "reviewed DESC"}
+ORDER = {"all": SHUFFLE, "results": "reviewed DESC",
+         "notcat": "COALESCE(p_real, -1) DESC, score DESC",  # possible discoveries: likeliest real first (``rank``)
+         "likely": "COALESCE(p_real, -1) DESC, score DESC"}
+BLIND_VIEWS = ("todo", "all")  # no catalogue match shown
+KNOWN_PER_UNKNOWN = 2  # "To review": the catalogued detections kept per one not catalogued
+CLAIM_S = 600  # s: a detection on a reviewer's screen is held for them this long
+RANK_EVERY = 300  # s: how often the result tabs score new detections with the ranking model
+INITIALS = re.compile(r"[A-Z]{2,4}")
+
+
+def initials(s) -> str:
+    """A reviewer's initials, checked: 2 to 4 letters, upper case."""
+    s = (s or "").strip().upper()
+    if not INITIALS.fullmatch(s):
+        raise ValueError("reviewer initials must be 2 to 4 letters")
+    return s
+
+
+def _pick(cid: int) -> float:
+    """A fixed pseudo-random number in [0, 1) for a detection, unrelated
+    to the queue's order (``SHUFFLE``): which catalogued ones "To review"
+    keeps, spread evenly through the queue."""
+    import hashlib
+    return int.from_bytes(hashlib.blake2b(f"pick{cid}".encode(), digest_size=8).digest(), "big") / 2.0 ** 64
 COLUMNS = ("id", "visit_dir", "det", "w4_score", "score", "n_frames", "ra", "dec",
            "t_ref", "rate", "pa", "mag", "verdict", "note", "reviewed",
-           "NULLIF(arc_arcsec, -1) arc_arcsec", "NULLIF(span_hours, -1) span_hours")
-UNBLINDED = ("status", "near", "gate", "known_name")  # once there is a verdict: not in "todo"
+           "NULLIF(arc_arcsec, -1) arc_arcsec", "NULLIF(span_hours, -1) span_hours", "grp", "reviewers", "disputed")
+UNBLINDED = ("status", "near", "gate", "known_name", "p_real", "known_v")  # once there is a verdict: not in the blind views
 MPC_DIR = "mpc"
 MPC_SETTINGS = "mpc.json"
 MPC_DEFAULTS = {"submitter": "", "institution": "", "observers": [], "measurers": [], "include_likely": False,
+                "include_precoveries": True, "include_skybot_only": False, "include_all_precoveries": False,
                 "comments": ["Archival WISE single-exposure (L1b) W3 and W4 images, 2010",
                              "Found by shift-and-stack, tracklets reviewed by eye"]}
+
+
+def _chosen(q) -> object:
+    """What the sky map, plots and report show, from the page's query:
+    ``all=1`` every detection not discarded (``plots.ALL``), else confirmed
+    and, with ``likely=1`` (the default), likely."""
+    from .plots import ALL
+    if q.get("all", ["0"])[0] == "1":
+        return ALL
+    return q.get("likely", ["1"])[0] == "1"
 
 
 class Reviewer:
@@ -64,29 +117,225 @@ class Reviewer:
         self.lock = threading.RLock()
         self._disc_thread = None
         self.mpl_lock = threading.Lock()
+        self._plot_lock = threading.Lock()
+        self._plot_cache = {}
+        self.claims = {}  # cid -> (initials, time.time()): on whose screen
+        self._ranked = 0.0  # when detections found since the ranking model was made were last scored
         C.fill_known_names(self.db)
         C.fill_arcs(self.db)
-
-    def candidates(self, view: str):
-        """The detections in ``view``; the catalogue match in all but "todo"."""
-        view = view if view in VIEWS else "todo"
-        cols = COLUMNS + (UNBLINDED if view != "todo" else ())
+        C.fill_known_v(self.db)
+        from . import repeats
         with self.lock:
-            rows = self.db.execute(f"SELECT {', '.join(cols)} FROM candidates WHERE {VIEWS[view]} "
-                                   f"ORDER BY {ORDER.get(view, 'reviewed DESC')}").fetchall()
-        return [dict(r) for r in rows]
+            repeats.assign(self.db)
+        self.propagate_verdicts()
+        self.confirm_catalogued_likely()
+        self.confirm_strong_catalogued()
+        from .game import Game
+        self.game = Game(self.out, self.db, self.lock, log=lambda m: print(m, flush=True))
+        self.game.fill_pool()
 
-    def results(self) -> dict:
-        """Verdict against catalogue match, counts (the Results tab)."""
+    def todo_ids(self) -> set:
+        """"To review": of the detections waiting ("all"), every one not
+        catalogued and exactly ``KNOWN_PER_UNKNOWN`` catalogued ones for
+        each, the waiting ones with the lowest ``_pick`` (a fixed random
+        draw). As the ones not catalogued get their verdicts, catalogued
+        ones drop out (those picked last first); none
+        are left once no uncatalogued one waits. They stay in "All".
+        Possible precoveries (``precovery_ids``) are always kept."""
         with self.lock:
-            rows = self.db.execute("SELECT COALESCE(verdict, 'unreviewed') v, status, COUNT(*) n FROM candidates "
-                                   f"WHERE {BLIND} OR verdict IS NOT NULL GROUP BY v, status").fetchall()
+            rows = self.db.execute(f"SELECT id, status FROM candidates WHERE {VIEWS['all']}").fetchall()
+        known = [r["id"] for r in rows if r["status"] == "known"]
+        n_unknown = len(rows) - len(known)
+        picked = sorted(known, key=_pick)[:KNOWN_PER_UNKNOWN * n_unknown]
+        pre = self.precovery_ids()
+        return ({r["id"] for r in rows if r["status"] != "known"} | set(picked)
+                | {i for i in known if i in pre})
+
+    def precovery_ids(self) -> set:
+        """The catalogued detections that are possible precoveries
+        (``precovery.json``: seen before the asteroid's first observation and
+        not inconsistent with it): always in "To review"."""
+        p = self.out / "precovery.json"
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            return set()
+        if getattr(self, "_pre", (None,))[0] != mt:
+            from . import precovery
+            try:
+                recs = precovery.load(self.out)
+            except (OSError, ValueError):
+                recs = {}
+            self._pre = (mt, {int(k) for k, r in recs.items()
+                              if r.get("new") and r.get("earlier") and r.get("ident") != "inconsistent"})
+        return self._pre[1]
+
+    def candidates(self, view: str, reviewer: str = None, by: str = None):
+        """The detections in ``view``; the catalogue match in all but the
+        blind views. ``reviewer``: who is asking (the blind views put the
+        ones on another reviewer's screen last); ``by``: only those this
+        reviewer judged (the other views), with every reviewer's verdict."""
+        view = view if view in VIEWS or view == "todo" else "todo"
+        self.propagate_verdicts()  # repeats found since their object was reviewed
+        self.confirm_strong_catalogued()  # catalogued and strong: no review needed
+        blind = view in BLIND_VIEWS
+        if not blind and time.time() - self._ranked > RANK_EVERY:  # P(real) of detections found since
+            from . import rank
+            self._ranked = time.time()
+            try:
+                with self.lock:  # predicted V of the catalogued found since
+                    C.fill_known_v(self.db)
+                self.confirm_catalogued_likely()  # catalogued since they were called likely
+                rank.score_missing(self.out, self.db, self.lock)
+            except Exception as e:  # never in the way of the review
+                print(f"rank: {type(e).__name__}: {e}", flush=True)
+        cols = COLUMNS + (UNBLINDED if not blind else ())
+        keep = self.todo_ids() if view == "todo" else None
+        q = "all" if view == "todo" else view
+        cond, args = VIEWS[q], ()
+        if by and not blind:
+            cond, args = f"({cond}) AND id IN (SELECT cid FROM reviews WHERE reviewer=?)", (by,)
+        with self.lock:
+            rows = self.db.execute(f"SELECT {', '.join(cols)} FROM candidates WHERE {cond} "
+                                   f"ORDER BY {ORDER.get(q, 'reviewed DESC')}", args).fetchall()
+            rows = [dict(r) for r in rows if keep is None or r["id"] in keep]
+            if not blind:
+                revs = {}
+                for x in self.db.execute("SELECT cid, reviewer, verdict, note, at FROM reviews ORDER BY at"):
+                    revs.setdefault(x["cid"], []).append(dict(x, cid=None))
+                for r in rows:
+                    r["reviews"] = [{k: v for k, v in x.items() if k != "cid"} for x in revs.get(r["id"], [])]
+            grps = {r["grp"] for r in rows if r["grp"] is not None}
+            copies = {}
+            for g in grps:
+                copies[g] = [dict(x) for x in self.db.execute(
+                    "SELECT id, visit_dir, det, t_ref, score, n_frames, verdict FROM candidates WHERE grp=? ORDER BY t_ref",
+                    (g,))]
+        for r in rows:  # the other detections of the same object
+            r["copies"] = [x for x in copies.get(r["grp"], []) if x["id"] != r["id"]]
+        if blind and reviewer:  # those on someone else's screen last
+            held = self.held_by_others(reviewer)
+            rows = [r for r in rows if r["id"] not in held] + [r for r in rows if r["id"] in held]
+        return self.game.interleave(rows) if blind else rows
+
+    # ---- several reviewers
+    def held_by_others(self, reviewer: str) -> set:
+        now = time.time()
+        with self.lock:
+            return {c for c, (who, t) in self.claims.items() if who != reviewer and now - t < CLAIM_S}
+
+    def claim(self, cid: int, reviewer: str) -> dict:
+        """Hold detection ``cid`` for ``reviewer`` while it is on their
+        screen (each reviewer holds one at a time). Not ok if it already
+        has a verdict or another reviewer holds it: the page moves on."""
+        if cid < 0:  # a decoy
+            return {"ok": True}
+        now = time.time()
+        with self.lock:
+            r = self.db.execute("SELECT verdict, reviewers FROM candidates WHERE id=?", (cid,)).fetchone()
+            if r is None:
+                raise KeyError(cid)
+            if r["verdict"] is not None:
+                return {"ok": False, "verdict": r["verdict"], "by": r["reviewers"] or ""}
+            who = self.claims.get(cid)
+            if who and who[0] != reviewer and now - who[1] < CLAIM_S:
+                return {"ok": False, "by": who[0]}
+            for c in [c for c, (w, _) in self.claims.items() if w == reviewer or now - _ >= CLAIM_S]:
+                del self.claims[c]
+            self.claims[cid] = (reviewer, now)
+        return {"ok": True}
+
+    def reviewers(self) -> dict:
+        """Each reviewer's verdicts (counts, possible discoveries, the last
+        30 days), their score and accuracy on the test cards, and how often
+        two reviewers who judged the same detection agreed."""
+        from datetime import date, timedelta
+        days = [(date.today() - timedelta(days=k)).isoformat() for k in range(29, -1, -1)]
+        out = {}
+        with self.lock:
+            for r in self.db.execute(
+                    "SELECT v.reviewer, v.verdict, COUNT(*) n, SUM(COALESCE(c.status, '') != 'known') notcat, "
+                    "MIN(v.at) first, MAX(v.at) last FROM reviews v JOIN candidates c ON c.id=v.cid "
+                    "GROUP BY v.reviewer, v.verdict"):
+                o = out.setdefault(r["reviewer"], {"reviewer": r["reviewer"], "confirmed": 0, "likely": 0,
+                                                   "rejected": 0, "notcat": 0, "first": r["first"],
+                                                   "last": r["last"], "per_day": {}})
+                o[r["verdict"]] = r["n"]
+                if r["verdict"] in ("confirmed", "likely"):
+                    o["notcat"] += r["notcat"]
+                o["first"], o["last"] = min(o["first"], r["first"]), max(o["last"], r["last"])
+            for r in self.db.execute("SELECT reviewer, substr(at, 1, 10) d, COUNT(*) n FROM reviews "
+                                     "WHERE at >= ? GROUP BY reviewer, d", (days[0],)):
+                out[r["reviewer"]]["per_day"][r["d"]] = r["n"]
+            pairs = {}
+            multi = self.db.execute("SELECT cid FROM reviews GROUP BY cid HAVING COUNT(*) > 1").fetchall()
+            for (cid,) in multi:
+                vs = self.db.execute("SELECT reviewer, verdict FROM reviews WHERE cid=? ORDER BY reviewer",
+                                     (cid,)).fetchall()
+                for i, a in enumerate(vs):
+                    for b in vs[i + 1:]:
+                        p = pairs.setdefault(f"{a[0]}+{b[0]}", {"a": a[0], "b": b[0], "n": 0, "same": 0})
+                        p["n"] += 1
+                        p["same"] += a[1] == b[1]
+            disputed = self.db.execute("SELECT COUNT(*) FROM candidates WHERE disputed=1").fetchone()[0]
+        game = self.game.by_reviewer()
+        for k, o in out.items():
+            o["per_day"] = [o["per_day"].get(d, 0) for d in days]
+            o["total"] = o["confirmed"] + o["likely"] + o["rejected"]
+            o["game"] = game.get(k)
+        return {"reviewers": sorted(out.values(), key=lambda o: -o["total"]), "days": days,
+                "pairs": list(pairs.values()), "disputed": disputed}
+
+    def group_ids(self, cid: int) -> list:
+        """``cid`` and the other detections of the same object."""
+        r = self.db.execute("SELECT grp FROM candidates WHERE id=?", (cid,)).fetchone()
+        if r is None:
+            raise KeyError(cid)
+        if r["grp"] is None:
+            return [cid]
+        return [x[0] for x in self.db.execute("SELECT id FROM candidates WHERE grp=? ORDER BY id", (r["grp"],))]
+
+    def propagate_verdicts(self) -> int:
+        """Give a detection found after its object was reviewed (a repeat in
+        a visit searched later) that object's verdict; how many."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT c.id, (SELECT r.id FROM candidates r WHERE r.grp=c.grp AND r.verdict IS NOT NULL "
+                "ORDER BY r.reviewed DESC LIMIT 1) src FROM candidates c WHERE c.verdict IS NULL AND c.grp IS NOT NULL"
+            ).fetchall()
+            n = 0
+            for cid, src in rows:
+                if src is None:
+                    continue
+                with self.db:
+                    self.db.execute("INSERT OR REPLACE INTO reviews SELECT ?, reviewer, verdict, note, at FROM reviews "
+                                    "WHERE cid=?", (cid, src))
+                    if not self.db.execute("SELECT 1 FROM reviews WHERE cid=?", (cid,)).fetchone():  # unattributed
+                        self.db.execute("INSERT INTO reviews SELECT ?, '', verdict, note, reviewed FROM candidates "
+                                        "WHERE id=?", (cid, src))
+                self._combine(cid)
+                n += 1
+            if n:
+                self.write_final_list()
+        return n
+
+    def results(self, by: str = None) -> dict:
+        """Verdict against catalogue match, counts (the Results tab); ``by``:
+        only the detections that reviewer judged, with their own verdict."""
+        with self.lock:
+            if by:
+                rows = self.db.execute("SELECT v.verdict v, c.status, COUNT(*) n FROM reviews v JOIN candidates c "
+                                       "ON c.id=v.cid WHERE v.reviewer=? GROUP BY v.verdict, c.status", (by,)).fetchall()
+            else:
+                rows = self.db.execute("SELECT COALESCE(verdict, 'unreviewed') v, status, COUNT(*) n FROM candidates "
+                                       f"WHERE {BLIND} OR verdict IS NOT NULL GROUP BY v, status").fetchall()
         out = {}
         for r in rows:
             out.setdefault(r["v"], {})[r["status"] or "unchecked"] = r["n"]
         return out
 
-    def state(self) -> dict:
+    def state(self, reviewer: str = None) -> dict:
+        self.confirm_strong_catalogued()  # so the counts leave them out
         live = {}
         p = self.out / C.STATUS_NAME
         if p.exists():
@@ -99,10 +348,17 @@ class Reviewer:
             summary = C.status_summary(self.out, db=self.db, lock=self.lock)
             counts = {v: self.db.execute(f"SELECT COUNT(*) FROM candidates WHERE {w}").fetchone()[0]
                       for v, w in VIEWS.items()}
+        counts["todo"] = len(self.todo_ids())
         counts["waiting"] = self.db.execute(f"SELECT COUNT(*) FROM candidates WHERE NOT ({BLIND})").fetchone()[0]
         return {"running": running, "state": live.get("state") if running else "not running",
                 "reason": live.get("reason", "") if running else "", "current": live.get("current", []) if running else [],
-                "control": C.read_control(self.out), "summary": summary, "counts": counts, "out": str(self.out)}
+                "control": C.read_control(self.out), "summary": summary, "counts": counts, "out": str(self.out),
+                "game": self.game.stats(reviewer), "reviewer_names": self.reviewer_names()}
+
+    def reviewer_names(self) -> list:
+        with self.lock:
+            return [r[0] for r in self.db.execute("SELECT DISTINCT reviewer FROM reviews WHERE reviewer != '' "
+                                                  "ORDER BY reviewer")]
 
     def sheet(self, cid: int):
         with self.lock:
@@ -110,32 +366,116 @@ class Reviewer:
         p = Path(r[0]) if r and r[0] else None
         return p.read_bytes() if p and p.exists() else None
 
-    def verdict(self, cid: int, verdict, note: str = "") -> dict:
-        from neodetect import review
-        from neodetect.evaluate import MATCH_TOL_PX
+    def verdict(self, cid: int, verdict, note: str = "", reviewer: str = None) -> dict:
+        """``reviewer``'s ``verdict`` (None: undo theirs) for detection
+        ``cid`` and every other detection of the same object (``repeats``).
+        ``others``: who had already given one (another tab got there first)."""
         if verdict not in VERDICTS + (None,):
             raise ValueError(verdict)
+        reviewer = reviewer or ""
+        if cid < 0:  # a decoy (``game``): scored, never recorded as a verdict
+            return {"ok": True, "n": 1, "game": self.game.on_verdict(cid, verdict, None, [cid], reviewer)}
+        with self.lock:
+            ids = self.group_ids(cid)
+            before = self.db.execute("SELECT verdict FROM candidates WHERE id=?", (cid,)).fetchone()[0]
+            others = [dict(r) for r in self.db.execute(
+                "SELECT reviewer, verdict FROM reviews WHERE cid=? AND reviewer != ?", (cid, reviewer))]
+            for i in ids:
+                self._review(i, reviewer, verdict, note)
+            self.claims.pop(cid, None)
+            self.write_final_list()
+        return {"ok": True, "n": len(ids), "others": others,
+                "game": self.game.on_verdict(cid, verdict, before, ids, reviewer)}
+
+    def confirm_catalogued_likely(self) -> int:
+        """The catalogued detections called likely (catalogued since, or
+        reviewed before ``CATALOGUED_LIKELY``): confirmed, each reviewer's
+        verdict and the combined one; how many."""
+        with self.lock:
+            ids = [r[0] for r in self.db.execute(
+                "SELECT DISTINCT r.cid FROM reviews r JOIN candidates c ON c.id=r.cid "
+                "WHERE r.verdict='likely' AND c.status='known'")]
+            with self.db:
+                self.db.executemany("UPDATE reviews SET verdict=? WHERE cid=? AND verdict='likely'",
+                                    [(CATALOGUED_LIKELY, i) for i in ids])
+            for i in ids:
+                self._combine(i)
+            if ids:
+                self.write_final_list()
+        return len(ids)
+
+    def confirm_strong_catalogued(self) -> int:
+        """The catalogued detections still waiting with a score above
+        ``AUTO_CONFIRM_SCORE``: confirmed (unattributed, noted
+        ``AUTO_CONFIRM_NOTE``), and the other detections of their objects
+        with them; how many."""
+        with self.lock:
+            ids = [r[0] for r in self.db.execute(
+                "SELECT id FROM candidates WHERE verdict IS NULL AND status='known' AND score > ? ORDER BY id",
+                (AUTO_CONFIRM_SCORE,))]
+            for i in ids:
+                if self.db.execute("SELECT verdict FROM candidates WHERE id=?", (i,)).fetchone()[0] is None:
+                    self._review(i, "", "confirmed", AUTO_CONFIRM_NOTE)  # a repeat of an earlier one: done
+            if ids:
+                self.propagate_verdicts()
+                self.write_final_list()
+        return len(ids)
+
+    def _review(self, cid: int, reviewer: str, verdict, note: str = "", at: str = None) -> None:
+        """Record (or, ``verdict`` None, remove) one reviewer's verdict, then
+        the combined one. "Likely" on a catalogued asteroid is recorded as
+        confirmed: the catalogue settles that it's real (``CATALOGUED_LIKELY``)."""
+        with self.lock, self.db:
+            if verdict == "likely" and self.db.execute(
+                    "SELECT 1 FROM candidates WHERE id=? AND status='known'", (cid,)).fetchone():
+                verdict = CATALOGUED_LIKELY
+            if verdict is None:
+                self.db.execute("DELETE FROM reviews WHERE cid=? AND reviewer=?", (cid, reviewer))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO reviews VALUES (?,?,?,?,?)",
+                                (cid, reviewer, verdict, note or None,
+                                 at or datetime.now().isoformat(timespec="seconds")))
+        self._combine(cid)
+
+    def _combine(self, cid: int) -> None:
+        """The detection's verdict from its reviewers' (``reviews``): a
+        confirmation wins, else the latest; disputed if they differ. Into
+        the database and the visit's ``review.json``."""
+        from neodetect import review
+        from neodetect.evaluate import MATCH_TOL_PX
         with self.lock:
             r = self.db.execute("SELECT visit_dir, det FROM candidates WHERE id=?", (cid,)).fetchone()
             if r is None:
                 raise KeyError(cid)
+            revs = [dict(x) for x in self.db.execute(
+                "SELECT reviewer, verdict, note, at FROM reviews WHERE cid=? ORDER BY at, reviewer", (cid,))]
+            if revs:
+                conf = [x for x in revs if x["verdict"] == "confirmed"]
+                top = conf[0] if conf else revs[-1]
+                verdict, at = top["verdict"], top["at"]
+                notes = [x for x in revs if x["note"]]
+                note = ((notes[0]["note"] if notes else None) if len(revs) == 1 else
+                        "; ".join(f"{x['reviewer'] or '?'}: {x['note']}" for x in notes)) or None
+                names = ",".join(x["reviewer"] for x in revs if x["reviewer"]) or None
+                disputed = int(len({x["verdict"] for x in revs}) > 1)
+            else:
+                verdict = note = at = names = None
+                disputed = 0
             vdir = Path(r["visit_dir"])
             doc = json.loads((vdir / "detections.json").read_text())
             verdicts = review.load_verdicts(vdir)
-            if verdict is None:  # undo
+            if verdict is None:  # undone
                 d = doc["detections"][r["det"]]
                 tol = MATCH_TOL_PX * doc["stats"]["pixel_scale_arcsec"]
                 verdicts = [v for v in verdicts if not review._same_object(v, d, tol)]
             else:
-                review.set_verdict(verdicts, doc, r["det"], verdict, note)
+                review.set_verdict(verdicts, doc, r["det"], verdict, note or "", reviewer=names or "",
+                                   reviews=revs if len(revs) > 1 else None)
             review.save_verdicts(vdir, verdicts)
             with self.db:
-                self.db.execute("UPDATE candidates SET verdict=?, note=?, reviewed=? WHERE id=?",
-                                (verdict, note or None, datetime.now().isoformat(timespec="seconds")
-                                 if verdict else None, cid))
+                self.db.execute("UPDATE candidates SET verdict=?, note=?, reviewed=?, reviewers=?, disputed=? "
+                                "WHERE id=?", (verdict, note, at, names, disputed, cid))
             C.settle_fits(self.db, vdir)
-            self.write_final_list()
-        return {"ok": True}
 
     def write_final_list(self) -> Path:
         """``confirmed.csv``: the confirmed and likely detections, with their
@@ -148,22 +488,24 @@ class Reviewer:
             w = csv.writer(fh)
             w.writerow(["verdict", "catalogue", "near", "ra_deg", "dec_deg", "t_ref_mjd", "rate_deg_day", "pa_deg",
                         "arc_arcsec", "span_hours", "w3_mag", "score", "w4_score", "gate", "n_frames", "note", "reviewed", "visit_dir",
-                        "detection"])
+                        "detection", "reviewers", "disputed", "p_real", "v_predicted"])
             for c in rows:
                 w.writerow([c["verdict"], c["status"], c["near"] or "",
                             f"{c['ra']:.5f}", f"{c['dec']:+.5f}", f"{c['t_ref']:.5f}", f"{c['rate']:.4f}",
                             f"{c['pa']:.1f}", "" if c["arc_arcsec"] is None else f"{c['arc_arcsec']:.1f}",
                             "" if c["span_hours"] is None else f"{c['span_hours']:.3f}", "" if c["mag"] is None else f"{c['mag']:.2f}", f"{c['score']:.1f}",
                             "" if c["w4_score"] is None else f"{c['w4_score']:.1f}", c["gate"], c["n_frames"],
-                            c["note"] or "", c["reviewed"], c["visit_dir"], c["det"]])
+                            c["note"] or "", c["reviewed"], c["visit_dir"], c["det"], c["reviewers"] or "",
+                            "yes" if c["disputed"] else "", "" if c.get("p_real") is None else f"{c['p_real']:.3f}",
+                            "" if c.get("known_v") is None else f"{c['known_v']:.1f}"])
         tmp.replace(path)
         return path
 
     # ---- sky map
-    def skymap(self, uncatalogued_only=False, include_likely=True) -> dict:
+    def skymap(self, uncatalogued_only=False, include_likely=True, by: str = None) -> dict:
         from .skymap import points
         with self.lock:
-            return points(self.db, uncatalogued_only, include_likely)
+            return points(self.db, uncatalogued_only, include_likely, reviewer=by)
 
     def skymap_png(self, uncatalogued_only=False, include_likely=True) -> bytes:
         import tempfile
@@ -172,10 +514,37 @@ class Reviewer:
             return write_skymap(self.out, Path(tmp) / "skymap.png", uncatalogued_only, include_likely).read_bytes()
 
     # ---- result plots
-    def plots(self, include_likely=True) -> dict:
+    def plot_data(self, include_likely=True) -> dict:
+        """``plots.data``, computed at most every ``PLOT_TTL`` s (~7 s each):
+        the Plots tab asks for it and then for each figure's PNG."""
+        import time
         from . import plots as P
+        key = (str(include_likely), self._plot_stamp())
+        with self._plot_lock:
+            hit = self._plot_cache.get(key[0])
+            if hit and hit[1] == key[1] and time.time() - hit[0] < PLOT_TTL:
+                return hit[2]
+            with self.lock:
+                d = P.data(self.out, self.db, include_likely)
+            self._plot_cache[key[0]] = (time.time(), key[1], d)
+            return d
+
+    def _plot_stamp(self) -> tuple:
+        """What the plots' data depends on that changes here: this page's own
+        writes (verdicts), and the files the lookups write. The campaign's
+        new visits show after ``PLOT_TTL``."""
+        def mtime(name):
+            try:
+                return (self.out / name).stat().st_mtime
+            except OSError:
+                return None
         with self.lock:
-            d = P.data(self.out, self.db, include_likely)
+            changes = self.db.total_changes
+        return (changes,) + tuple(mtime(n) for n in ("discovery_cache.json", "precovery.json", "precovery_jpl.json",
+                                                     "wise_assoc.json", "neowise_diameters.json", "game/game.sqlite"))
+
+    def plots(self, include_likely=True) -> dict:
+        d = self.plot_data(include_likely)
         if d["discovery"]["pending"]:
             self.fetch_discoveries()
         d["discovery"]["fetching"] = self._disc_thread is not None and self._disc_thread.is_alive()
@@ -203,10 +572,9 @@ class Reviewer:
         from . import plots as P
         if name not in P.PLOTS:
             return None
-        with self.lock:
-            d = P.data(self.out, self.db, include_likely)
-            with self.mpl_lock, tempfile.TemporaryDirectory() as tmp:  # pyplot isn't thread-safe
-                return P.render(name, d, self.db, Path(tmp) / f"{name}.png").read_bytes()
+        d = self.plot_data(include_likely)
+        with self.lock, self.mpl_lock, tempfile.TemporaryDirectory() as tmp:  # pyplot isn't thread-safe
+            return P.render(name, d, self.db, Path(tmp) / f"{name}.png").read_bytes()
 
     def report_pdf(self, include_likely=True) -> bytes:
         """The PDF report (``report.py``), made with its own database
@@ -238,23 +606,41 @@ class Reviewer:
         (self.out / MPC_SETTINGS).write_text(json.dumps(st, indent=1))
         return st
 
-    def export_mpc(self, include_likely: bool = None) -> dict:
+    def export_mpc(self, include_likely: bool = None, include_precoveries: bool = None,
+                   include_skybot_only: bool = None, include_all_precoveries: bool = None) -> dict:
         """The confirmed detections not catalogued (and the likely ones,
         with ``include_likely``) as an ADES PSV file to submit to the MPC:
         one tracklet each, its trkSub ``NF`` and the detection's id in base
-        36 (the same in every export), the spacecraft's position from the
-        frame headers, no photometry (W3/W4 aren't ADES bands)."""
+        36 (the same in every export; for an object found more than once,
+        the lowest of its detections' ids, and each exposure once), the spacecraft's position from the
+        frame headers, no photometry (W3/W4 aren't ADES bands).
+
+        With ``include_precoveries``, also the precoveries of catalogued
+        asteroids (``neowise precovery``; ``precovery.reportable``) under
+        their permID / provID: confirmed (or likely), earlier than the MPC's
+        record and not in it, the identification verified by JPL Horizons
+        (or, with ``include_skybot_only``, resting on SkyBoT's match alone),
+        and improving the orbit (all of them with ``include_all_precoveries``).
+        Their spacecraft positions come from what the orbit step saved, so
+        they need no FITS."""
         from neodetect.cli import _review_frames
         from neodetect.report import ades_rows, check_ades, write_ades_psv
         st = self.mpc_settings()
         if include_likely is None:
             include_likely = st["include_likely"]
+        if include_precoveries is None:
+            include_precoveries = st["include_precoveries"]
+        if include_skybot_only is None:
+            include_skybot_only = st["include_skybot_only"]
+        if include_all_precoveries is None:
+            include_all_precoveries = st["include_all_precoveries"]
         wanted = ("confirmed", "likely") if include_likely else ("confirmed",)
         cands = [c for c in self.candidates("notcat") if c["verdict"] in wanted]
         by_visit = {}
         for c in cands:
             by_visit.setdefault(c["visit_dir"], {})[c["det"]] = c
         rows, listed, skipped = [], [], []
+        times = {}  # trkSub -> exposure times already in it: an exposure two fields share is reported once
         for vdir, dets in sorted(by_visit.items()):
             doc = json.loads((Path(vdir) / "detections.json").read_text())
             try:
@@ -265,19 +651,50 @@ class Reviewer:
             heads = [f.header for f in seq.frames]
             for det, c in sorted(dets.items()):
                 one = dict(doc, detections=[doc["detections"][det]])
-                trk = trksub(c["id"])
+                trk = trksub(c["grp"] or c["id"])  # one tracklet per object found more than once
+                seen = times.setdefault(trk, set())
                 new = [dict(r, trkSub=trk, permID="", provID="", mag="", rmsMag="", band="")
-                       for r in ades_rows(one, heads)]
+                       for r in ades_rows(one, heads, positions="measured") if r["obsTime"] not in seen]
+                seen.update(r["obsTime"] for r in new)
                 rows += new
                 listed.append({"trkSub": trk, "id": c["id"], "verdict": c["verdict"], "catalogue": c["status"],
-                               "near": c["near"] or "", "observations": len(new), "ra_deg": c["ra"],
+                               "near": c["near"] or "", "observations": len(new), "positions": _source(new), "ra_deg": c["ra"],
                                "dec_deg": c["dec"], "t_ref_mjd": c["t_ref"], "rate_deg_day": c["rate"],
-                               "note": c["note"] or "", "visit_dir": vdir, "det": det})
+                               "note": c["note"] or "", "visit_dir": vdir, "det": det,
+                               "reviewers": c["reviewers"] or "", "p_real": c.get("p_real")})
+        n_pre = 0
+        if include_precoveries:
+            from . import precovery as PC
+            verdict_now = {r["id"]: r["verdict"] for r in self.db.execute(
+                "SELECT id, verdict FROM candidates WHERE status='known'")}
+            for rec in sorted(PC.load(self.out).values(), key=lambda r: r["id"]):
+                rec = dict(rec, verdict=verdict_now.get(rec["id"]))  # as reviewed now
+                if not (rec["verdict"] in wanted and rec["new"] and rec["earlier"]):
+                    continue
+                doc = json.loads((Path(rec["visit_dir"]) / "detections.json").read_text())
+                d = doc["detections"][rec["det"]]
+                rec["spacecraft"] = PC.has_spacecraft(d, doc.get("frames") or [])  # saved since the check?
+                if not PC.reportable(rec, wanted, include_skybot_only, include_all_precoveries):
+                    continue
+                des = rec["desig"]
+                perm, prov = (des, "") if des.isdigit() else ("", des)
+                new = [dict(r, permID=perm, provID=prov, trkSub="", mag="", rmsMag="", band="")
+                       for r in ades_rows(dict(doc, detections=[d]), PC.ades_headers(doc["frames"]),
+                                          positions="measured")]
+                rows += new
+                n_pre += 1
+                listed.append({"trkSub": "", "id": rec["id"], "verdict": rec["verdict"], "catalogue": "known",
+                               "near": "", "observations": len(new), "positions": _source(new),
+                               "ra_deg": d["ra_deg"], "dec_deg": d["dec_deg"],
+                               "t_ref_mjd": d["t_ref_mjd"], "rate_deg_day": d["rate_deg_day"],
+                               "note": f"precovery of {rec['name']} ({rec['ident']}; MPC record from "
+                                       f"{rec['mpc']['first']})", "visit_dir": rec["visit_dir"], "det": rec["det"],
+                               "reviewers": self._names(rec["id"]), "p_real": None})
         submitter = st["submitter"].strip()
         measurers = st["measurers"] or ([submitter] if submitter else [])
         problems = check_ades(rows, submitter, measurers) if rows else []
         out = {"path": None, "observations": len(rows), "objects": len(listed), "skipped": skipped,
-               "problems": problems}
+               "problems": problems, "precoveries": n_pre}
         if not rows or problems:
             return out
         stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
@@ -295,11 +712,64 @@ class Reviewer:
         out["file"] = path.name
         return out
 
+    def _names(self, cid) -> str:
+        r = self.db.execute("SELECT reviewers FROM candidates WHERE id=?", (cid,)).fetchone()
+        return (r and r[0]) or ""
+
     def mpc_file(self, name: str):
         if not re.fullmatch(r"neofind_C51_\d{8}T\d{6}\.(psv|csv)", name):
             return None
         p = self.out / MPC_DIR / name
         return p.read_bytes() if p.exists() else None
+
+
+def attribute(out, who: str, log=print) -> dict:
+    """Give every verdict that names no reviewer (those from before there
+    were several) to ``who``: in the ``reviews`` table, keeping its time,
+    in the visits' ``review.json`` (where the login name stood) and in the
+    game's record. Run with the review page stopped; once is enough."""
+    import getpass
+    from neodetect import review
+    who = initials(who)
+    out = Path(out)
+    db = C.connect(out)
+    login = getpass.getuser()
+    with db:
+        n = db.execute("INSERT INTO reviews SELECT id, ?, verdict, note, reviewed FROM candidates c WHERE "
+                       "verdict IS NOT NULL AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.cid=c.id)", (who,)).rowcount
+        n_blank = db.execute("UPDATE reviews SET reviewer=? WHERE reviewer='' AND NOT EXISTS "
+                             "(SELECT 1 FROM reviews r WHERE r.cid=reviews.cid AND r.reviewer=?)", (who, who)).rowcount
+        db.execute("UPDATE candidates SET reviewers=?, disputed=0 WHERE verdict IS NOT NULL AND "
+                   "COALESCE(reviewers, '') IN ('', ?)", (who, who))
+    files = 0
+    for (vdir,) in db.execute("SELECT DISTINCT visit_dir FROM candidates WHERE verdict IS NOT NULL").fetchall():
+        vs = review.load_verdicts(vdir)
+        changed = False
+        for v in vs:
+            if v.get("reviewer") in (None, "", login):
+                v["reviewer"] = who
+                changed = True
+        if changed:
+            review.save_verdicts(vdir, vs)
+            files += 1
+    db.close()
+    g = out / "game" / "game.sqlite"
+    n_game = 0
+    if g.exists():
+        from . import game as G
+        gdb = G.connect(g)
+        with gdb:
+            n_game = gdb.execute("UPDATE events SET reviewer=? WHERE COALESCE(reviewer, '')=''", (who,)).rowcount
+        gdb.close()
+    r = {"reviews": n + n_blank, "review_json": files, "game_events": n_game}
+    log(f"attributed to {who}: {r['reviews']} verdicts, {files} review.json files, {n_game} game cards")
+    return r
+
+
+def _source(rows) -> str:
+    """How a tracklet's positions were made (``report.ades_rows``): "measured"
+    on each frame, or "track" (a few on the fitted path: too few measured)."""
+    return "/".join(sorted({r["_positions"] for r in rows})) or ""
 
 
 def trksub(cid: int) -> str:
@@ -311,6 +781,14 @@ def trksub(cid: int) -> str:
         if not n:
             break
     return "NF" + s.rjust(6, "0")
+
+
+def _who(q, key):
+    """Initials from the query string, or None (absent or not initials)."""
+    try:
+        return initials(q.get(key, [""])[0]) if q.get(key, [""])[0] else None
+    except ValueError:
+        return None
 
 
 def make_handler(rv: Reviewer):
@@ -333,24 +811,27 @@ def make_handler(rv: Reviewer):
             q = parse_qs(u.query)
             if u.path == "/":
                 return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+            me, by = _who(q, "reviewer"), _who(q, "by")
             if u.path == "/api/state":
-                return self._send(200, rv.state())
+                return self._send(200, rv.state(me))
             if u.path == "/api/candidates":
-                return self._send(200, rv.candidates(q.get("view", ["todo"])[0]))
+                return self._send(200, rv.candidates(q.get("view", ["todo"])[0], me, by))
             if u.path == "/api/results":
-                return self._send(200, rv.results())
+                return self._send(200, rv.results(by))
+            if u.path == "/api/reviewers":
+                return self._send(200, rv.reviewers())
             if u.path in ("/api/skymap", "/skymap.png"):
                 only = q.get("uncatalogued", ["0"])[0] == "1"
-                likely = q.get("likely", ["1"])[0] == "1"
+                likely = _chosen(q)
                 if u.path == "/api/skymap":
-                    return self._send(200, rv.skymap(only, likely))
+                    return self._send(200, rv.skymap(only, likely, by))
                 return self._send(200, rv.skymap_png(only, likely), "image/png")
             if u.path == "/api/discovery":
-                return self._send(200, rv.discovery(q.get("likely", ["1"])[0] == "1"))
+                return self._send(200, rv.discovery(_chosen(q)))
             if u.path == "/api/plots":
-                return self._send(200, rv.plots(q.get("likely", ["1"])[0] == "1"))
+                return self._send(200, rv.plots(_chosen(q)))
             if u.path.startswith("/plots/") and u.path.endswith(".png"):
-                png = rv.plot_png(u.path[len("/plots/"):-4], q.get("likely", ["1"])[0] == "1")
+                png = rv.plot_png(u.path[len("/plots/"):-4], _chosen(q))
                 return self._send(200, png, "image/png") if png else self._send(404, {"error": "no such plot"})
             if u.path == "/api/mpc":
                 return self._send(200, rv.mpc_settings())
@@ -366,7 +847,7 @@ def make_handler(rv: Reviewer):
                 self.end_headers()
                 return self.wfile.write(data)
             if u.path == "/report.pdf":
-                data = rv.report_pdf(q.get("likely", ["1"])[0] == "1")
+                data = rv.report_pdf(_chosen(q))
                 self.send_response(200)
                 self.send_header("Content-Type", "application/pdf")
                 self.send_header("Content-Disposition",
@@ -374,6 +855,9 @@ def make_handler(rv: Reviewer):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 return self.wfile.write(data)
+            if u.path.startswith("/game/sheet/"):
+                png = rv.game.sheet(int(u.path.split("/")[3].split(".")[0]))
+                return self._send(200, png, "image/png") if png else self._send(404, {"error": "no sheet"})
             if u.path.startswith("/sheet/"):
                 png = rv.sheet(int(u.path.split("/")[2].split(".")[0]))
                 return self._send(200, png, "image/png") if png else self._send(404, {"error": "no sheet"})
@@ -385,7 +869,15 @@ def make_handler(rv: Reviewer):
             try:
                 body = json.loads(self.rfile.read(n) or b"{}")
                 if u.path == "/api/verdict":
-                    return self._send(200, rv.verdict(int(body["id"]), body.get("verdict"), body.get("note", "")))
+                    try:
+                        who = initials(body.get("reviewer"))
+                    except ValueError as e:
+                        return self._send(400, {"error": str(e)})
+                    return self._send(200, rv.verdict(int(body["id"]), body.get("verdict"), body.get("note", ""), who))
+                if u.path == "/api/claim":
+                    return self._send(200, rv.claim(int(body["id"]), initials(body.get("reviewer"))))
+                if u.path == "/api/game":
+                    return self._send(200, rv.game.set_enabled(bool(body.get("enabled"))))
                 if u.path == "/api/control":
                     a = body.get("action")
                     if a == "pause":
@@ -414,6 +906,8 @@ def serve(out, host="127.0.0.1", port=8765):
     except KeyboardInterrupt:
         pass
 
+
+PLOT_TTL = 60.0  # s: the plots' data is reused this long
 
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -456,6 +950,18 @@ button.act:hover{border-color:var(--accent)}
 #skyTable{margin-top:12px}#skyTable table{border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
 #skyTable th,#skyTable td{border-bottom:1px solid var(--line);padding:3px 10px;text-align:left}
 #plots{padding:16px;position:relative}#plots[hidden]{display:none}
+#me{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--mute)}#me b{color:var(--ink);font-size:14px;letter-spacing:.04em}
+#me button{font-size:12px;padding:2px 9px}
+#byTog{display:flex;gap:5px;align-items:center;font-size:12px;color:var(--mute)}#byTog[hidden]{display:none}
+#byTog select{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:2px 4px}
+#revs{padding:16px}#revs[hidden]{display:none}
+#revs table{border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums;margin-top:10px}
+#revs td,#revs th{border-bottom:1px solid var(--line);padding:5px 10px;text-align:right;vertical-align:middle}
+#revs th{color:var(--mute);font-weight:600;font-size:12px}#revs td:first-child,#revs th:first-child{text-align:left}
+#revs td a{color:var(--accent);text-decoration:none}#revs .s{color:var(--mute);font-size:11px}
+svg.spark{display:block}svg.spark rect{fill:var(--cat)}svg.spark rect.z{fill:var(--line)}
+.who{color:var(--mute);font-size:11px;margin-left:4px}
+#meErr{color:var(--bad);font-size:13px;min-height:1.2em;margin-top:6px}
 #plots .bar{display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
 #plots .bar label{display:flex;gap:6px;align-items:center;cursor:pointer}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:16px}
@@ -466,6 +972,9 @@ button.act:hover{border-color:var(--accent)}
 .card a.act:hover{border-color:var(--accent)}
 .leg{display:flex;gap:16px;flex-wrap:wrap;color:var(--mute);font-size:12px;align-items:center;margin-top:6px}
 .leg i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;vertical-align:-1px}
+.leg i.heatkey,#sky .leg i.heatkey{width:34px;border-radius:2px;background:linear-gradient(90deg,color-mix(in srgb,var(--cat) 14%,transparent),var(--cat))}
+.leg i.heatkey.viridis,#sky .leg i.heatkey.viridis{background:linear-gradient(90deg,#440154,#3b528b,#21918c,#5ec962,#fde725)}
+.leg i.heatkey.grey{background:linear-gradient(90deg,color-mix(in srgb,var(--mute) 10%,transparent),color-mix(in srgb,var(--mute) 55%,transparent))}
 svg.chart{width:100%;height:auto;display:block;overflow:visible}
 svg.chart .grid{stroke:var(--line);stroke-width:1}svg.chart .axis{stroke:var(--mute);stroke-width:1}
 svg.chart .lab{fill:var(--mute);font-size:11px}svg.chart .ttl{fill:var(--ink);font-size:11px}
@@ -482,6 +991,7 @@ svg.chart [data-k]{cursor:default}svg.chart .click{cursor:pointer}
 #plots nav{display:flex;gap:6px 14px;flex-wrap:wrap;font-size:13px}#plots nav a{color:var(--accent);text-decoration:none}
 #plots h2.group{font-size:13px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute);margin:22px 0 8px}
 .mult h3{margin:6px 0 0!important}
+#plots img.vimg{display:block;max-width:100%;height:auto;margin:10px 0;background:#fff;border-radius:6px}
 #plots table{border-collapse:collapse;font-size:12px;font-variant-numeric:tabular-nums}
 #plots td,#plots th{border-bottom:1px solid var(--line);padding:3px 10px;text-align:right}
 main{display:grid;grid-template-columns:minmax(220px,300px) 1fr;gap:16px;padding:16px;align-items:start}
@@ -512,6 +1022,9 @@ dt{color:var(--mute);font-size:12px}dd{margin:0;font-variant-numeric:tabular-num
 input[type=text]{flex:1;min-width:180px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);
  background:var(--bg);color:var(--ink);font:inherit}
 .hint{color:var(--mute);font-size:12px;margin-top:10px}
+.copies{margin-top:10px;font-size:12px}.copies summary{cursor:pointer;color:var(--ink)}
+.copies .copy{margin-top:8px}.copies .s{color:var(--mute);margin-bottom:3px}
+.hint.sheetkey{margin-top:6px}.sheetkey .sw{display:inline-block;width:11px;height:11px;border:2px solid;margin:0 4px 0 1px;vertical-align:-1px;box-sizing:border-box}
 .empty{color:var(--mute);padding:30px;text-align:center}
 #toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--bg);
  padding:8px 14px;border-radius:8px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
@@ -524,24 +1037,39 @@ dialog label{display:block;margin:10px 0 3px;font-size:13px;color:var(--mute)}
 dialog input[type=text],dialog textarea{width:100%;box-sizing:border-box;padding:7px 9px;border-radius:8px;
  border:1px solid var(--line);background:var(--bg);color:var(--ink);font:inherit}
 dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap}
+#score{display:flex;gap:10px;align-items:center;font-size:12px;color:var(--mute);font-variant-numeric:tabular-nums}
+#score b{color:var(--ink)}#allTog{display:flex;gap:5px;align-items:center;font-size:12px;color:var(--mute);cursor:pointer}#gameTog{display:flex;gap:5px;align-items:center;font-size:12px;color:var(--mute);cursor:pointer}
+.reveal{border:1px solid var(--line);border-left:4px solid var(--accent);background:var(--chip);border-radius:8px;
+ padding:9px 12px;margin-bottom:12px}
+.reveal.ok{border-left-color:var(--ok)}.reveal.miss{border-left-color:var(--bad)}
+.reveal .rt{display:flex;gap:10px;align-items:baseline}.reveal .rt b{font-size:15px}.reveal .rt .pts{margin-left:auto;font-weight:700;color:var(--ok)}
+.reveal .rl{color:var(--mute);font-size:13px;margin-top:3px}.reveal .rh{font-size:11px;color:var(--mute);text-transform:uppercase;letter-spacing:.05em}
 #mpcOut{margin-top:10px;font-size:13px}#mpcOut .bad{color:var(--bad)}#mpcOut a{color:var(--accent)}
 .zoom{display:flex;gap:6px;align-items:center;color:var(--mute);font-size:12px;margin:8px 0}
 </style></head><body>
 <header>
  <h1>NEOfind blind review</h1>
+ <div id="me" title="Your initials go with every verdict you give in this tab. Someone else taking over this computer: Switch, or open a new tab."><span>Reviewer</span><b id="meName">–</b><button class="act" id="meBtn">Switch</button></div>
  <div class="state"><span class="dot" id="dot"></span><span id="stateText">…</span></div>
  <button class="act" id="pauseBtn" hidden></button>
  <div class="spacer"></div>
+ <div id="score" hidden></div>
+ <label id="gameTog" title="After each verdict, show what the detection was and score it; now and then a decoy test card. Off: none of this (points so far are kept)"><input type="checkbox" id="gameOn"> Score &amp; reveal</label>
  <div class="tabs" id="tabs">
-  <button data-v="todo" class="on">To review <span></span></button>
+  <button data-v="todo" class="on" title="Every detection not catalogued still waiting, with 2 catalogued ones not yet reviewed for each, picked at random and every possible precovery, mixed in a random order (blind: which is which shows after the verdict)">To review <span></span></button>
+  <button data-v="all" title="Every detection still waiting, catalogued or not (blind)">All <span></span></button>
   <button data-v="confirmed">Confirmed <span></span></button>
-  <button data-v="likely">Likely <span></span></button>
-  <button data-v="notcat" title="Confirmed or likely, and no catalogued asteroid there: possible discoveries">Not catalogued <span></span></button>
+  <button data-v="likely" title="Kept as likely: likeliest real first (P(real))">Likely <span></span></button>
+  <button data-v="notcat" title="Confirmed or likely, and no catalogued asteroid there: possible discoveries, likeliest real first (P(real))">Not catalogued <span></span></button>
   <button data-v="rejected">Discarded <span></span></button>
   <button data-v="results" title="Every detection with a verdict, and the verdicts against the catalogue">Results <span></span></button>
+  <button data-v="disputed" title="Detections two reviewers judged differently (a confirmation wins): worth a decision">Disputed <span></span></button>
+  <button data-v="reviewers" title="Who reviewed what: each reviewer's verdicts, test-card accuracy and agreement">Reviewers <span></span></button>
   <button data-v="skymap" title="Where the confirmed (and likely) asteroids are on the sky">Sky map <span></span></button>
   <button data-v="plots" title="Completeness, motion, the detections not catalogued, and astrometry">Plots <span></span></button>
  </div>
+ <label id="byTog" hidden title="Only the detections this reviewer judged (the result tabs and the sky map); each detection shows every reviewer's verdict"><span>Judged by</span><select id="bySel"><option value="">everyone</option></select></label>
+ <label id="allTog" title="Show every detection not discarded in the sky map, plots and PDF report, including the ones not reviewed yet (catalogued ones drawn as confirmed, the others as likely). This shows which of them are catalogued, so it gives away the answer for cards still waiting. Off: only confirmed (and likely) ones."><input type="checkbox" id="allOn"> Include not reviewed</label>
  <a class="act" id="reportBtn" href="/report.pdf?likely=1" download title="A PDF of the results and the significant findings: summary, the detections not catalogued, every plot, the asteroids seen before discovery">PDF report</a>
  <button class="act" id="exportBtn" title="ADES PSV file of the confirmed detections not catalogued, to submit to the MPC">Export for MPC</button>
 </header>
@@ -553,7 +1081,7 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
  <div class="bar">
   <label><input type="checkbox" id="skyNew"> Only not catalogued</label>
   <label><input type="checkbox" id="skyLikely" checked> Include likely</label>
-  <span class="leg"><span><i style="background:var(--new)"></i>not catalogued</span><span><i style="background:var(--cat)"></i>catalogued</span>
+  <span class="leg"><span><i style="background:var(--new)"></i>not catalogued</span><span class="catdot"><i style="background:var(--cat)"></i>catalogued</span><span class="heatleg"></span>
    <span><i style="border:2px solid var(--mute);box-sizing:border-box"></i>ring: likely</span><span><i style="background:var(--field);border-radius:2px"></i>field searched</span>
    <span>— ecliptic, ┄ edge of the band</span></span>
   <span id="skyCount" class="hint" style="margin:0"></span>
@@ -567,9 +1095,9 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
   <label><input type="checkbox" id="plLikely" checked> Include likely</label>
   <span id="plCount" class="hint" style="margin:0"></span>
  </div>
- <nav>Results: <a href="#pl-completeness">Completeness</a><a href="#pl-motion">Motion</a><a href="#pl-gallery">Not catalogued</a>
-  <a href="#pl-astrometry">Astrometry</a><a href="#pl-discovery">Before discovery</a> · Checks: <a href="#pl-scores">Scores</a><a href="#pl-brightness">Brightness</a>
-  <a href="#pl-galactic">Galactic latitude</a><a href="#pl-ecliptic">Along the ecliptic</a><a href="#pl-solar">Solar system</a><a href="#pl-progress">Progress</a></nav>
+ <nav>Results: <a href="#pl-completeness">Completeness</a><a href="#pl-motion">Motion</a>
+  <a href="#pl-orbits">Orbits</a><a href="#pl-astrometry">Astrometry</a><a href="#pl-discovery">Before discovery</a> · Worth: <!--VALUENAV--> · Checks: <a href="#pl-scores">Scores</a><a href="#pl-brightness">Brightness</a>
+  <a href="#pl-galactic">Galactic latitude</a><a href="#pl-ecliptic">Along the ecliptic</a><a href="#pl-solar">Solar system</a><a href="#pl-progress">Progress</a> · <a href="#pl-gallery">Cutout sheets</a></nav>
  <h2 class="group">Results</h2>
  <div class="card" id="pl-completeness"><h2>Completeness</h2>
   <div class="hint">Of the catalogued asteroids that crossed a searched field on at least <span class="minfr">3</span> frames, the fraction
@@ -584,22 +1112,36 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
  <div class="card" id="pl-motion"><h2>Motion</h2>
   <div class="hint">Each confirmed or likely detection's motion along and across the ecliptic. Catalogued main-belt asteroids form the
    clump (dashed: 5σ of it); a detection not catalogued far from it doesn't move like a main-belt asteroid. Hover for details, click to open.</div>
-  <div class="leg"><span><i style="background:var(--new)"></i>not catalogued</span><span><i style="background:var(--cat)"></i>catalogued</span>
+  <div class="leg" id="mLeg"><span><i style="background:var(--new)"></i>not catalogued</span><span class="catdot"><i style="background:var(--cat)"></i>catalogued</span><span class="heatleg"></span>
    <span><i style="border:2px solid var(--mute);box-sizing:border-box"></i>ring: likely</span><span>┄ 5σ of the main belt</span></div>
   <div class="charts"><div><h3>All</h3><svg class="chart" id="mAll" viewBox="0 0 520 420"></svg></div>
    <div><h3>Close up of the main belt</h3><svg class="chart" id="mZoom" viewBox="0 0 520 420"></svg></div></div>
   <div class="leg"><a class="act" data-png="motion" download>Download PNG</a></div>
  </div>
- <div class="card" id="pl-gallery"><h2>Not catalogued</h2>
-  <div class="hint">The confirmed and likely detections with no catalogued asteroid there, the most unusual motion first
-   (σ: distance from the main-belt clump above). Click one to open it.</div>
-  <div class="gal" id="gal"></div>
-  <div class="leg"><a class="act" data-png="gallery" download>Download PNG</a></div>
+ <div class="card" id="pl-orbits"><h2>Orbits of the detections not catalogued</h2>
+  <div class="hint">Each detection's orbit from its ~1-day arc, by systematic ranging (trial distances and radial speeds, each fitted to the
+   per-frame positions) weighted by the catalogued asteroids' orbits (population prior) and, where W4 was measured, by the W3/W4 thermal
+   colour. A day's arc pins down distance and inclination; a and e follow mostly from the prior. Where the prior can't place an orbit
+   (median e above 0.6), the flat-prior fit is shown instead. Left: each one's most probable orbit and its sample orbits' positions at the
+   time, from ecliptic north; right: medians with 68% ranges over the catalogued asteroids' orbits (grey). Hover for details, click to open.</div>
+  <div class="leg"><span><i style="background:var(--new)"></i>good fit</span><span><i style="border:2px solid var(--new);box-sizing:border-box"></i>fair or poor fit</span>
+   <span class="catdot"><i style="background:var(--field)"></i>catalogued asteroids</span><span class="heatleg"></span><span>┄ perihelion 1.3 AU (NEO to the left)</span></div>
+  <div class="charts"><div><h3 id="oTitle">From ecliptic north</h3><svg class="chart" id="oTop" viewBox="0 0 520 520"></svg></div>
+   <div><h3>Eccentricity</h3><svg class="chart" id="oAE" viewBox="0 0 520 250"></svg><h3>Inclination</h3><svg class="chart" id="oAI" viewBox="0 0 520 250"></svg></div></div>
+  <div class="leg"><a class="act" data-png="orbits" download>Download PNG</a></div>
+  <h3>The fits</h3><div class="hint">Most likely NEOs first. Fit: χ² per degree of freedom of the positions (about 1 when the fit matches their errors); good: ≤3 on
+   5+ frames, fair: ≤10. Prior: the fit shown (pop.: population prior; +th: with the thermal colour). Ranges: 68%. P(NEO): perihelion below 1.3 AU,
+   with the population prior and with the flat prior (which doesn't pull unusual orbits toward the main belt); labelled on the map: above 50% with both.</div>
+  <div id="oTable" style="overflow-x:auto"></div>
+  <h3>How well such fits work: the catalogued asteroids</h3><div class="hint">The same fits of the catalogued asteroids found, against their catalogued
+   orbits (JPL's Small-Body Database): median error of the median, and how often the catalogued value is inside the 68% and 95% ranges (68% and
+   95% if the ranges are right). False NEO: main-belt and other non-NEO asteroids given P(NEO) above 50%.</div>
+  <div id="oVal" style="overflow-x:auto"></div>
  </div>
  <div class="card" id="pl-astrometry"><h2>Astrometry</h2>
   <div class="hint" id="aStats"></div>
-  <div class="leg"><span><i style="background:var(--field)"></i>each observation</span><span><i style="background:var(--cat)"></i>each detection (median of its frames)</span>
-   <span>┄ 1 pixel</span></div>
+  <div class="leg" id="aLeg"><span class="catdot"><i style="background:var(--field)"></i>each observation</span><span class="catdot"><i style="background:var(--cat)"></i>each detection (median of its frames)</span>
+   <span class="heatleg"></span><span><i style="border:2px solid var(--cat);box-sizing:border-box"></i>ring: likely</span><span>┄ 1 pixel</span></div>
   <div class="charts"><div><h3>Measured − catalogue position (arcsec; east to the left)</h3><svg class="chart" id="aSky" viewBox="0 0 460 440"></svg></div>
    <div><h3>Each detection's offset against its track score</h3><svg class="chart" id="aScore" viewBox="0 0 460 440"></svg></div></div>
   <div class="leg"><a class="act" data-png="astrometry" download>Download PNG</a></div>
@@ -614,6 +1156,7 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
   <details><summary>Seen before discovery</summary><div id="dTable"></div></details>
   <div class="leg"><a class="act" data-png="discovery" download>Download PNG</a></div>
  </div>
+ <!--VALUE-->
  <h2 class="group">Checks on the search</h2>
  <div class="card" id="pl-scores"><h2>Scores</h2>
   <div class="hint">Detections by track score and verdict, and per score the fraction of those reviewed judged real (confirmed or likely).
@@ -648,8 +1191,8 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
  <div class="card" id="pl-solar"><h2>Solar system</h2>
   <div class="hint">Where the catalogued confirmed and likely detections' asteroids were, seen from ecliptic north (x toward the vernal equinox),
    from their catalogued distances; grey, every catalogued asteroid on a searched field. Black: the Earth, and WISE with it, during the visits.</div>
-  <div class="leg"><span><i style="background:var(--cat)"></i>main belt</span><span><i style="background:var(--aqua)"></i>Cybele, Hilda, Trojan</span>
-   <span><i style="background:var(--new)"></i>NEA, Mars-crosser</span><span><i style="background:var(--field)"></i>on a searched field</span></div>
+  <div class="leg" id="ssLeg"><span class="catdot"><i style="background:var(--cat)"></i>main belt</span><span class="heatleg"></span><span><i style="background:var(--aqua)"></i>Cybele, Hilda, Trojan</span>
+   <span><i style="background:var(--new)"></i>NEA, Mars-crosser</span><span><i style="border:2px solid var(--mute);box-sizing:border-box"></i>ring: likely</span><span class="catdot"><i style="background:var(--field)"></i>on a searched field</span></div>
   <svg class="chart" id="solar" viewBox="0 0 640 640" style="max-width:720px"></svg>
   <div class="leg"><a class="act" data-png="solar_system" download>Download PNG</a></div>
  </div>
@@ -660,12 +1203,29 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
    <h3 id="pN"></h3><svg class="chart" id="prN" viewBox="0 0 1000 190"></svg></div>
   <div class="leg"><a class="act" data-png="progress" download>Download PNG</a></div>
  </div>
+ <h2 class="group">Cutout sheets</h2>
+ <div class="card" id="pl-gallery"><h2>Not catalogued: cutout sheets</h2>
+  <div class="hint">The confirmed and likely detections with no catalogued asteroid there, the most unusual motion first
+   (σ: distance from the main-belt clump in Motion). Click one to open it.</div>
+  <div class="hint sheetkey"><i class="sw" style="border-color:#ffb400"></i><b>Orange border:</b> the search left this frame out. Either its flux on the track was much brighter than the other frames' (a star, cosmic ray or latent image on the track), or the position is off the image or masked (dark blue pixels). Only frames without an orange border count toward the score, the <i class="sw" style="border-color:#3cdc5a"></i>green stack and the orbit fit. Worth a second look: the object plainly visible in an orange frame (a real detection dropped, which costs the orbit a position), or most frames orange (the detection rests on very few frames).<br><i class="sw" style="border-color:#3cdc5a"></i><b>Green border:</b> the stack of the used frames, smoothed to the PSF and stretched by its own noise, so a mover too faint for any one frame shows as a blob on the crosshair. Smoothing makes noise and artefacts look like blobs too, so check the <i class="sw" style="border-color:#3ca0dc"></i><b>blue-bordered</b> half-stacks (even and odd frames apart): a real mover sits on the crosshair in both; a blob in one half only, or off the crosshair, comes from one or two frames.</div>
+  <div class="gal" id="gal"></div>
+  <div class="leg"><a class="act" data-png="gallery" download>Download PNG</a></div>
+ </div>
  <div id="plotTip"></div>
 </section>
+<section id="revs" hidden></section>
 <div id="toast"></div>
+<dialog id="meDlg"><form method="dialog" id="meForm">
+ <h2>Who is reviewing?</h2>
+ <div class="hint">Your initials (2 to 4 letters) go with every verdict you give in this browser tab. Each new tab asks again, so the next person to use this computer opens a new tab, or clicks Switch.</div>
+ <label for="meIn">Initials</label><input type="text" id="meIn" maxlength="4" autocomplete="off" list="meList" style="text-transform:uppercase"><datalist id="meList"></datalist>
+ <div id="meErr"></div>
+ <div class="row"><button class="big ok" id="meGo" type="submit">Start reviewing</button></div>
+</form></dialog>
 <dialog id="mpcDlg"><form method="dialog" id="mpcForm">
  <h2>Export for the MPC</h2>
- <div class="hint">An ADES PSV file (station C51, WISE) of the confirmed detections that are not catalogued, one tracklet each,
+ <div class="hint">An ADES PSV file (station C51, WISE) of the confirmed detections that are not catalogued, one tracklet each
+  (and, if ticked below, precoveries of catalogued asteroids under their designations),
   to submit at minorplanetcenter.net (it can be checked first with their PSV test page). The names go in the file's header.</div>
  <label for="mSub">Submitter name (required, e.g. J. Smith)</label><input type="text" id="mSub">
  <label for="mInst">Institution</label><input type="text" id="mInst">
@@ -673,12 +1233,20 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
  <label for="mObs">Observers, one per line (optional)</label><textarea id="mObs" rows="2"></textarea>
  <label for="mCom">Comment lines</label><textarea id="mCom" rows="2"></textarea>
  <label><input type="checkbox" id="mLikely"> Include the ones marked likely</label>
+ <label><input type="checkbox" id="mPre"> Include precoveries of catalogued asteroids (earlier than the MPC's record, not in it, checked against JPL Horizons; run <code>neowise precovery</code> first)</label>
+ <label><input type="checkbox" id="mAllPre"> … also those that barely improve the orbit (JPL already knows the 2010 position to better than 0.5″)</label>
+ <label><input type="checkbox" id="mSky"> … also those only SkyBoT's match identifies (Horizons can't check them: JPL's orbit too uncertain in 2010)</label>
  <div id="mpcOut"></div>
  <div class="row"><button class="act" value="cancel">Close</button><button class="big ok" id="mpcGo" type="button">Write file</button></div>
 </form></dialog>
 <script>
-let view="todo", items=[], sel=0, zoom=1;
+const isBlind=v=>v==="todo"||v==="all";
+let view="todo", items=[], sel=0, zoom=1, reveal=null, game=null, me=null, claimSkips=0;
+try{me=sessionStorage.getItem("neofind.me")}catch(e){}
+const enc=encodeURIComponent, byV=()=>$("#bySel").value, byQ=()=>byV()?"&by="+enc(byV()):"", meQ=()=>me?"&reviewer="+enc(me):"";
+const RESULT_VIEWS=["confirmed","likely","notcat","rejected","results","disputed","skymap"];
 const VNAME={confirmed:"confirmed",likely:"likely",rejected:"discarded"};
+const vname=o=>o.unreviewed?"not reviewed":VNAME[o.verdict];
 const $=s=>document.querySelector(s);
 const fmt=(x,d)=>x==null?"–":Number(x).toFixed(d);
 // arc (first to last frame used) and the time it spans: 1871″ -> 31.2′
@@ -691,50 +1259,83 @@ async function api(path,body){const r=await fetch(path,body?{method:"POST",heade
 function catLabel(c){return c.status==="known"?(c.known_name||"catalogued asteroid"):c.status==="near-known"?"near "+(c.near||"a catalogued asteroid"):"not catalogued"}
 function w4Label(c){return c.w4_score==null?"no W4":`W4 ${fmt(c.w4_score,1)}`}
 async function refreshState(){
- try{const s=await api("/api/state");
+ try{const s=await api("/api/state"+(me?"?reviewer="+enc(me):""));
   const st=s.state, dot=$("#dot"); dot.className="dot "+st.replace(/ /g,"-");
   let txt=st==="not running"?"Campaign not running":st[0].toUpperCase()+st.slice(1)+(s.reason?` — ${s.reason}`:"");
   const v=s.summary.visits||{}; txt+=` · ${(v.done||0)} visits searched`;
   if(s.summary.projected_days!=null) txt+=` · ~${s.summary.projected_days} days left`;
-  else if(s.summary.projected_active_hours!=null) txt+=` · ~${s.summary.projected_active_hours} active hours left`;
+  else if(s.summary.projected_active_hours!=null) txt+=` · ~${s.summary.projected_active_hours.toLocaleString()} active hours left${s.summary.bands?" near the ecliptic":""}`;
+  const wp=s.summary.wide_projection;
+  if(wp) txt+=` · ~${wp.projected_active_hours.toLocaleString()} beyond it (${(100*wp.fraction_done).toFixed(1)}% done)`;
   if(s.counts.waiting) txt+=` · ${s.counts.waiting} detections waiting for blind sheets`;
   $("#stateText").textContent=txt;
   const b=$("#pauseBtn"); const paused=!!(s.control&&s.control.paused);
   b.hidden=false; b.textContent=paused?"Resume campaign":"Pause campaign"; b.dataset.a=paused?"resume":"pause";
+  showScore(s.game); setNames(s.reviewer_names||[]);
   document.querySelectorAll("#tabs button").forEach(x=>x.querySelector("span").textContent=s.counts[x.dataset.v]==null?"":`(${s.counts[x.dataset.v]})`);
  }catch(e){$("#stateText").textContent="Review server unreachable"}
 }
+function setNames(ns){
+ const sel=$("#bySel"), cur=sel.value, want=["",...ns];
+ if([...sel.options].map(o=>o.value).join()!==want.join()){
+  sel.innerHTML=want.map(n=>`<option value="${esc(n)}">${n?esc(n):"everyone"}</option>`).join(""); sel.value=want.includes(cur)?cur:""}
+ $("#meList").innerHTML=ns.map(n=>`<option value="${esc(n)}">`).join("")}
+function setMe(v){me=v; try{sessionStorage.setItem("neofind.me",v)}catch(e){} $("#meName").textContent=v; if($("#meDlg").open) $("#meDlg").close(); reveal=null; refreshState(); if(isBlind(view)) load(false)}
+function askMe(){$("#meIn").value=me||""; $("#meErr").textContent=""; $("#meDlg").showModal(); $("#meIn").focus()}
+$("#meForm").onsubmit=e=>{const v=$("#meIn").value.trim().toUpperCase();
+ if(!/^[A-Z]{2,4}$/.test(v)){e.preventDefault(); $("#meErr").textContent="Initials: 2 to 4 letters."; return}
+ setMe(v); toast(`Reviewing as ${v}`)};
+$("#meDlg").addEventListener("cancel",e=>{if(!me)e.preventDefault()});
+$("#meBtn").onclick=askMe;
+function accPct(a){return a.of?`${Math.round(100*a.right/a.of)}% of ${a.of}`:"none yet"}
+function showScore(g){
+ if(!g)return; game=g; $("#gameOn").checked=g.enabled; const el=$("#score"); el.hidden=!g.enabled; if(!g.enabled)return;
+ const k=g.accuracy.known, d=g.accuracy.decoy;
+ el.innerHTML=`<span title="Your points (${esc(me||"")}) for every card reviewed with Score & reveal on, by what it was worth to the search; more for a test card answered right"><b>${g.points}</b> pts · today <b>${g.today_points}</b> (${g.today_cards} cards)</span>
+  <span title="Test cards answered right. Catalogued asteroids (right: confirm or likely): ${k.recent_right}/${k.recent_of} of the last ${k.recent_of}. Decoys (right: discard): ${d.recent_right}/${d.recent_of} of the last ${d.recent_of}.">Real ones kept: <b>${accPct(k)}</b> · Decoys caught: <b>${accPct(d)}</b></span>${wiseSpan(g.wise)}`}
+function wiseSpan(w){
+ if(!w||!w.of)return "";
+ return ` <span title="Of the catalogued asteroids you confirmed or called likely (each counted once), how many WISE itself discovered in its 2010-11 survey: credited to WISE in JPL's Small-Body Database. Out of the ${w.of.toLocaleString()} with a credited discovery (numbered asteroids)${w.pending?`; ${w.pending.toLocaleString()} still to look up (Plots tab)`:""}.">WISE's own discoveries: <b>${w.wise.toLocaleString()}</b> (${(100*w.wise/w.of).toFixed(1)}%)</span>`}
+function revealHtml(){
+ if(!reveal||!isBlind(view)||!(game&&game.enabled))return "";
+ const r=reveal, cls=r.correct===true?"ok":r.correct===false?"miss":"";
+ return `<div class="reveal ${cls}"><div class="rh">The last card was</div><div class="rt"><b>${esc(r.title)}</b>
+  ${r.test?`<span>${r.correct?"✓ right":"✗ miss"}</span>`:""}<span class="pts">+${r.points}</span></div>
+  ${r.lines.map(l=>`<div class="rl">${esc(l)}</div>`).join("")}</div>`}
 async function load(keep){
  const cur=items[sel]&&items[sel].id;
- items=await api("/api/candidates?view="+view);
+ const tok=load.tok=(load.tok||0)+1;
+ const got=await api("/api/candidates?view="+view+meQ()+(isBlind(view)?"":byQ()));
+ if(tok!==load.tok) return; // a newer load (another tab or filter) replaced this one
+ items=got;
  if(keep&&cur!=null){const i=items.findIndex(x=>x.id===cur); sel=i>=0?i:Math.min(sel,items.length-1)} else sel=Math.min(sel,Math.max(0,items.length-1));
  renderList(); renderDetail(); refreshState();
 }
 function renderList(){
  const L=$("#list");
- if(!items.length){L.innerHTML=`<div class="empty">${view==="todo"?"Nothing left to review.":"None yet."}</div>`;return}
+ if(!items.length){L.innerHTML=`<div class="empty">${view==="todo"?"Nothing left to review here; any detections still waiting are in All.":view==="all"?"Nothing left to review.":"None yet."}</div>`;return}
  L.innerHTML=items.map((c,i)=>`<div class="item${i===sel?" sel":""}" data-i="${i}">
   <span class="t">${fmt(c.ra,4)} ${c.dec>=0?"+":""}${fmt(c.dec,4)}</span>
-  <span class="pill ${c.verdict||""}">${c.verdict?VNAME[c.verdict]:w4Label(c)}</span>
-  <span class="s">score ${fmt(c.score,1)} · ${c.n_frames} fr · ${fmt(c.rate,3)}°/d</span>${view!=="todo"?`<span class="s cat">${catLabel(c)}</span>`:""}</div>`).join("");
+  <span class="pill ${c.verdict||""}">${c.verdict?VNAME[c.verdict]+(c.disputed?" ⚑":""):w4Label(c)}</span>
+  <span class="s">score ${fmt(c.score,1)} · ${c.n_frames} fr · ${fmt(c.rate,3)}°/d${(c.copies||[]).length?` · found ${c.copies.length+1}×`:""}</span>${!isBlind(view)?`<span class="s cat">${catLabel(c)}${c.status!=="known"&&c.p_real!=null?` · <span title="P(real): how likely a real detection, from how its signal is spread over the frames">P ${fmt(c.p_real,2)}</span>`:""}${c.reviewers?`<span class="who">${esc(c.reviewers)}</span>`:""}</span>`:""}</div>`).join("");
  L.querySelectorAll(".item").forEach(e=>e.onclick=()=>{sel=+e.dataset.i;renderList();renderDetail()});
  const s=L.querySelector(".sel"); s&&s.scrollIntoView({block:"nearest"});
 }
 let resTable="";
 async function loadResults(){
- const r=await api("/api/results"), cols=["known","near-known","suspect","unchecked"], rowsV=["confirmed","likely","rejected","unreviewed"];
+ const r=await api("/api/results"+(byV()?"?by="+enc(byV()):"")), cols=["known","near-known","suspect","unchecked"], rowsV=["confirmed","likely","rejected","unreviewed"];
  resTable=`<table class="res"><tr><th>Verdict \\ catalogue</th>${cols.map(c=>`<th>${c==="suspect"?"not catalogued":c}</th>`).join("")}</tr>`+
   rowsV.map(v=>`<tr><td>${VNAME[v]||v}</td>${cols.map(c=>`<td>${(r[v]||{})[c]||0}</td>`).join("")}</tr>`).join("")+"</table>";
 }
 function renderDetail(){
  const D=$("#detail"), c=items[sel];
- const head=view==="results"?resTable:"";
- if(!c){D.innerHTML=head+`<div class="empty">${view==="todo"?"Nothing left to review. New detections appear as the campaign searches, and as blind sheets are made for visits searched earlier.":"Nothing here."}</div>`;return}
+ const head=(view==="results"?resTable:"")+revealHtml();
+ if(!c){D.innerHTML=head+`<div class="empty">${isBlind(view)?"Nothing left to review. New detections appear as the campaign searches, and as blind sheets are made for visits searched earlier.":"Nothing here."}</div>`;return}
  const date=new Date((c.t_ref-40587)*86400000).toISOString().replace("T"," ").slice(0,16);
  D.innerHTML=head+`
  <div class="zoom">Zoom <button class="act" data-z="-1">−</button><button class="act" data-z="1">+</button>
   <span>${sel+1} of ${items.length}</span></div>
- <div class="sheet"><img id="img" src="/sheet/${c.id}.png" alt="cutout sheet"></div>
+ <div class="sheet"><img id="img" src="${c.sheet_url||`/sheet/${c.id}.png`}" alt="cutout sheet"></div>
  <dl>
   <div><dt>Position (J2000)</dt><dd>${fmt(c.ra,5)} ${c.dec>=0?"+":""}${fmt(c.dec,5)}</dd></div>
   <div><dt>Epoch (UTC)</dt><dd>${date}</dd></div>
@@ -742,40 +1343,78 @@ function renderDetail(){
   <div><dt>Arc · time span</dt><dd title="first to last of the ${c.n_frames} frames the track was measured on${c.arc_arcsec!=null?": "+fmt(c.arc_arcsec,1)+"″ in "+fmt(c.span_hours,2)+" h":""}">${arcSpan(c)}</dd></div>
   <div><dt>W3 magnitude</dt><dd>${fmt(c.mag,2)}</dd></div>
   <div><dt>Track score (W3+W4)</dt><dd>${fmt(c.score,1)} on ${c.n_frames} frames</dd></div>
+  ${!isBlind(view)&&c.p_real!=null?`<div><dt title="How likely this is a real detection, beyond its score: from the frames in the stack, how evenly the signal is spread over them, the agreement of their fluxes and of the even and odd half-stacks, and the frame-to-frame noise along the track. Learnt from catalogued asteroids, time-scrambled copies of the visits and the review (neowise rank).">P(real)</dt><dd>${fmt(c.p_real,2)}${c.status==="known"?' <span class="who">catalogued: a check</span>':""}</dd></div>`:""}
   <div><dt>W4 track score</dt><dd>${c.w4_score==null?"no W4 frames":fmt(c.w4_score,1)}</dd></div>
-  ${view!=="todo"?`<div><dt>Catalogue</dt><dd>${catLabel(c)}</dd></div>`:""}
-  <div><dt>Verdict</dt><dd>${c.verdict?VNAME[c.verdict]+(c.note?" — "+c.note:""):"none"}</dd></div>
+  ${!isBlind(view)?`<div><dt>Catalogue</dt><dd>${catLabel(c)}</dd></div>`:""}
+  <div><dt>Verdict</dt><dd>${verdictHtml(c)}</dd></div>
  </dl>
  <div class="hint">${c.visit_dir} #${c.det}</div>
+ ${copiesHtml(c)}
  <div class="verdict">
   <button class="big ok" id="bOk">Confirm (C)</button>
   <button class="big mid" id="bMid">Likely (L)</button>
   <button class="big bad" id="bBad">Discard (D)</button>
-  ${c.verdict?'<button class="big skip" id="bUndo">Undo (U)</button>':'<button class="big skip" id="bSkip">Skip (S)</button>'}
-  <input type="text" id="note" placeholder="Note (optional)" value="${(c.note||"").replace(/"/g,"&quot;")}">
+  ${mine(c)?'<button class="big skip" id="bUndo" title="Take back your own verdict">Undo (U)</button>':'<button class="big skip" id="bSkip">Skip (S)</button>'}
+  <input type="text" id="note" placeholder="Note (optional)" value="${myNote(c).replace(/"/g,"&quot;")}">
  </div>
- <div class="hint">${view==="todo"?"Blind: whether this is a catalogued asteroid is shown once it has a verdict.":"The catalogue match is shown because this detection has a verdict."} Upper row: each frame, stars and all. Lower row: the other frames' median subtracted. Green panel: the frames stacked along the track.
-  Keys: C confirm · L likely · D discard · S/→ next · ← previous · U undo · +/− zoom.</div>`;
+ <div class="hint">${isBlind(view)?"Blind: whether this is a catalogued asteroid is shown once it has a verdict.":"The catalogue match is shown because this detection has a verdict."} Upper row: each frame, stars and all. Lower row: the other frames' median subtracted. Green panel: the frames stacked along the track; blue: the even and odd frames stacked apart.
+  Keys: C confirm · L likely · D discard · S/→ next · ← previous · U undo · +/− zoom.</div>
+ <div class="hint sheetkey"><i class="sw" style="border-color:#ffb400"></i><b>Orange border:</b> the search left this frame out. Either its flux on the track was much brighter than the other frames' (a star, cosmic ray or latent image on the track), or the position is off the image or masked (dark blue pixels). Only frames without an orange border count toward the score, the <i class="sw" style="border-color:#3cdc5a"></i>green stack and the orbit fit. Worth a second look: the object plainly visible in an orange frame (a real detection dropped, which costs the orbit a position), or most frames orange (the detection rests on very few frames).<br><i class="sw" style="border-color:#3cdc5a"></i><b>Green border:</b> the stack of the used frames, smoothed to the PSF and stretched by its own noise, so a mover too faint for any one frame shows as a blob on the crosshair. Smoothing makes noise and artefacts look like blobs too, so check the <i class="sw" style="border-color:#3ca0dc"></i><b>blue-bordered</b> half-stacks (even and odd frames apart): a real mover sits on the crosshair in both; a blob in one half only, or off the crosshair, comes from one or two frames.</div>`;
  const img=$("#img"); img.onload=()=>{img.style.width=img.naturalWidth*zoom+"px"};
  $("#bOk").onclick=()=>decide("confirmed"); $("#bMid").onclick=()=>decide("likely"); $("#bBad").onclick=()=>decide("rejected");
  $("#bSkip")&&($("#bSkip").onclick=()=>move(1)); $("#bUndo")&&($("#bUndo").onclick=()=>decide(null));
  D.querySelectorAll("[data-z]").forEach(b=>b.onclick=()=>setZoom(+b.dataset.z));
+ if(isBlind(view)&&!c.decoy&&me) claimCur(c);
 }
+const mine=c=>(c.reviews||[]).some(x=>x.reviewer===me);
+const myNote=c=>{const r=c.reviews||[]; if(!r.length) return c.note||""; const m=r.find(x=>x.reviewer===me); return (m&&m.note)||""};
+function verdictHtml(c){
+ if(!c.verdict) return "none";
+ const rs=c.reviews||[], when=t=>(t||"").slice(0,16).replace("T"," ");
+ let h=VNAME[c.verdict]+(c.disputed?' <span class="pill fail" title="Reviewers disagree; a confirmation wins">disputed</span>':"");
+ if(rs.length<=1) return h+(rs[0]&&rs[0].reviewer?` by <b>${esc(rs[0].reviewer)}</b> <span class="who">${when(rs[0].at)}</span>`:"")+(c.note?" — "+esc(c.note):"");
+ return h+rs.map(x=>`<br><b>${esc(x.reviewer||"?")}</b>: ${VNAME[x.verdict]}${x.note?" — "+esc(x.note):""} <span class="who">${when(x.at)}</span>`).join("")}
+async function claimCur(c){
+ // hold this detection while it is on screen; if someone has it open or judged it, move on
+ let r; try{r=await api("/api/claim",{id:c.id,reviewer:me})}catch(e){return}
+ if(r.ok){claimSkips=0; return}
+ const i=items.indexOf(c); if(i<0||items[sel]!==c) return;
+ items.splice(i,1);
+ if(r.verdict) toast(`Already judged by ${r.by||"someone"} (${VNAME[r.verdict]}): taken off your list`);
+ else{items.push(c); toast(`${r.by} has this one open: moved to the end of your list`)}
+ if(++claimSkips>items.length){claimSkips=0; toast("Everything left is open in someone else's tab"); return}
+ if(sel>=items.length) sel=0; renderList(); renderDetail()}
 function setZoom(d){zoom=Math.min(3,Math.max(0.5,zoom+d*0.25));const i=$("#img");i&&(i.style.width=i.naturalWidth*zoom+"px")}
 function move(d){if(!items.length)return; sel=(sel+d+items.length)%items.length; renderList(); renderDetail()}
+function copiesHtml(c){
+ const cp=c.copies||[]; if(!cp.length) return "";
+ const when=t=>new Date((t-40587)*86400000).toISOString().replace("T"," ").slice(0,16);
+ const field=d=>{const p=d.split("/"); return p[p.length-2].replace(/_s[\d.]+_w3$/,"")};
+ return `<details class="copies"><summary>Also found in ${cp.length} other search${cp.length>1?"es":""}: the same object by position and motion.
+  Your verdict applies to all ${cp.length+1}, and all their positions go into one orbit fit.</summary>
+  ${cp.map(x=>`<div class="copy"><div class="s">${field(x.visit_dir)} #${x.det} · ${when(x.t_ref)} UTC · score ${fmt(x.score,1)} on ${x.n_frames} fr</div>
+   <div class="sheet"><img loading="lazy" src="/sheet/${x.id}.png" alt="cutout sheet of the copy"></div></div>`).join("")}</details>`;
+}
 async function decide(v){
  const c=items[sel]; if(!c)return;
+ if(!me){askMe(); return}
+ if(c.decoy&&!v)return;
  const note=($("#note")||{}).value||"";
- try{await api("/api/verdict",{id:c.id,verdict:v,note});
-  toast(v==="confirmed"?"Confirmed — added to confirmed.csv":v==="likely"?"Likely — added to confirmed.csv":v==="rejected"?"Discarded":"Verdict removed");
+ try{const res=await api("/api/verdict",{id:c.id,verdict:v,note,reviewer:me});
+  if(res.game&&res.game.stats)showScore(res.game.stats);
+  reveal=res.game&&res.game.reveal||null;
+  const nc=(c.copies||[]).length, all=nc?` (all ${nc+1} copies)`:"";
+  const oth=(res.others||[]).map(x=>`${x.reviewer||"?"} (${VNAME[x.verdict]})`).join(", ");
+  toast((v==="confirmed"?"Confirmed — added to confirmed.csv":v==="likely"?"Likely — added to confirmed.csv":v==="rejected"?"Discarded":"Your verdict removed")+all+
+   (v&&oth?` · also judged by ${oth}`:""));
   if(view==="results") await loadResults();
-  if(view==="todo"&&v){items.splice(sel,1); if(sel>=items.length)sel=Math.max(0,items.length-1); renderList(); renderDetail(); refreshState()}
+  if(isBlind(view)&&v){items.splice(sel,1); if(sel>=items.length)sel=Math.max(0,items.length-1); renderList(); renderDetail(); refreshState()}
   else await load(true);
  }catch(e){toast("Error: "+e.message)}
 }
 document.addEventListener("keydown",e=>{
  if(e.target.id==="note"){if(e.key==="Enter")decide("confirmed");if(e.key==="Escape")e.target.blur();return}
- if(view==="skymap"||view==="plots"||$("#mpcDlg").open||/^(INPUT|TEXTAREA)$/.test(e.target.tagName))return;
+ if(view==="skymap"||view==="plots"||view==="reviewers"||$("#mpcDlg").open||$("#meDlg").open||/^(INPUT|TEXTAREA)$/.test(e.target.tagName))return;
  const k=e.key.toLowerCase();
  if(k==="c")decide("confirmed");else if(k==="l")decide("likely");else if(k==="d")decide("rejected");else if(k==="u")decide(null);
  else if(k==="s"||k==="arrowright"||k==="j")move(1);else if(k==="arrowleft"||k==="k")move(-1);
@@ -783,9 +1422,28 @@ document.addEventListener("keydown",e=>{
 });
 function showTab(v){
  document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.v===v));
- view=v; sel=0; $("main").hidden=v==="skymap"||v==="plots"; $("#sky").hidden=v!=="skymap"; $("#plots").hidden=v!=="plots"}
+ view=v; sel=0; $("main").hidden=v==="skymap"||v==="plots"||v==="reviewers"; $("#sky").hidden=v!=="skymap"; $("#plots").hidden=v!=="plots";
+ $("#revs").hidden=v!=="reviewers"; $("#byTog").hidden=!RESULT_VIEWS.includes(v)}
 document.querySelectorAll("#tabs button").forEach(b=>b.onclick=async()=>{
- showTab(b.dataset.v); if(view==="skymap") return drawSky(); if(view==="plots") return drawPlots(); if(view==="results") await loadResults(); load(false)});
+ showTab(b.dataset.v); if(view==="skymap") return drawSky(); if(view==="plots") return drawPlots(); if(view==="reviewers") return drawReviewers();
+ if(view==="results") await loadResults(); load(false)});
+$("#bySel").onchange=async()=>{if(view==="skymap") return drawSky(); if(view==="results") await loadResults(); if(RESULT_VIEWS.includes(view)) load(false)};
+async function drawReviewers(){
+ const R=await api("/api/reviewers"), el=$("#revs");
+ const pct=a=>a&&a.of?`${Math.round(100*a.right/a.of)}% <span class="s">of ${a.of}</span>`:"–";
+ const n=x=>(x||0).toLocaleString(), day=t=>t?t.slice(0,10):"–";
+ const spark=v=>{const mx=Math.max(1,...v), W=150, H=28, bw=W/v.length;
+  return `<svg class="spark" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="verdicts per day, last 30 days">`+v.map((k,i)=>{const h=k?Math.max(2,H*k/mx):1;
+   return `<rect x="${(i*bw+0.5).toFixed(1)}" y="${(H-h).toFixed(1)}" width="${Math.max(1,bw-1.5).toFixed(1)}" height="${h.toFixed(1)}" rx="1"${k?"":' class="z"'}><title>${R.days[i]}: ${k} verdict${k===1?"":"s"}</title></rect>`}).join("")+"</svg>"};
+ let h=`<div class="card"><h2>Reviewers</h2><div class="hint">Each reviewer's own verdicts (a detection two people judged counts for both). Possible discoveries: confirmed or likely and not catalogued. Real ones kept and decoys caught: the test cards, with Score &amp; reveal on. Click the initials for that reviewer's results.</div>`;
+ h+=R.reviewers.length?`<table><tr><th>Reviewer</th><th>Confirmed</th><th>Likely</th><th>Discarded</th><th>Total</th><th>Possible discoveries</th><th>Real ones kept</th><th>Decoys caught</th><th>Points</th><th>First</th><th>Last</th><th>Last 30 days</th></tr>`+
+  R.reviewers.map(o=>`<tr><td>${o.reviewer?`<a href="#" data-by="${esc(o.reviewer)}"><b>${esc(o.reviewer)}</b></a>`:"(no initials)"}</td><td>${n(o.confirmed)}</td><td>${n(o.likely)}</td><td>${n(o.rejected)}</td><td><b>${n(o.total)}</b></td><td>${n(o.notcat)}</td>
+   <td>${pct(o.game&&o.game.known)}</td><td>${pct(o.game&&o.game.decoy)}</td><td>${o.game?n(o.game.points):"–"}</td><td>${day(o.first)}</td><td>${day(o.last)}</td><td>${spark(o.per_day)}</td></tr>`).join("")+"</table>"
+  :`<div class="empty">No verdicts yet.</div>`;
+ h+=`</div><div class="card"><h2>Agreement</h2><div class="hint">Detections two reviewers both judged (two tabs at the same moment, or a second look from a result tab), and how often they agreed. ${R.disputed?`${n(R.disputed)} disputed: see the Disputed tab.`:"None disputed."}</div>`+
+  (R.pairs.length?`<table><tr><th>Reviewers</th><th>Both judged</th><th>Same verdict</th></tr>${R.pairs.map(p=>`<tr><td>${esc(p.a||"?")} &amp; ${esc(p.b||"?")}</td><td>${n(p.n)}</td><td>${Math.round(100*p.same/p.n)}%</td></tr>`).join("")}</table>`:"")+"</div>";
+ el.innerHTML=h;
+ el.querySelectorAll("[data-by]").forEach(a=>a.onclick=async e=>{e.preventDefault(); $("#bySel").value=a.dataset.by; showTab("results"); await loadResults(); load(false)})}
 // ---- sky map: Hammer-Aitoff, RA 180 in the middle, increasing to the left
 const R2=Math.SQRT2, SW=1000, SH=520, SX=SW/2/(2*R2)*0.97, SY=SX;
 function hammer(ra,dec){const l=-(((ra%360)+360)%360-180)*Math.PI/180, p=dec*Math.PI/180, d=Math.sqrt(1+Math.cos(p)*Math.cos(l/2));
@@ -799,7 +1457,7 @@ function line(pts){let d="",prev=null;for(const [ra,dec] of pts){const [x,y]=ham
  d+=(prev==null||Math.abs(x-prev)>SW/3?"M":"L")+x.toFixed(1)+" "+y.toFixed(1);prev=x}return d}
 let skyData=null;
 async function drawSky(){
- const only=$("#skyNew").checked, likely=$("#skyLikely").checked, q=`uncatalogued=${only?1:0}&likely=${likely?1:0}`;
+ const only=$("#skyNew").checked, likely=$("#skyLikely").checked, q=`uncatalogued=${only?1:0}&likely=${likely?1:0}${allQ()}${byQ()}`;
  $("#skyPng").href="/skymap.png?"+q;
  skyData=await api("/api/skymap?"+q); const D=skyData, svg=$("#skySvg");
  let g="";
@@ -811,12 +1469,16 @@ async function drawSky(){
  g+=`<path fill="var(--field)" d="${D.searched.map(([ra,dec])=>{const [x,y]=hammer(ra,dec);return `M${(x-2.5).toFixed(1)} ${(y-2.5).toFixed(1)}h5v5h-5z`}).join("")}"/>`;
  g+=`<path class="ecl" d="${line(eclPts(0))}"/>`;
  if(D.lat_max) g+=`<path class="band" d="${line(eclPts(D.lat_max))}"/><path class="band" d="${line(eclPts(-D.lat_max))}"/>`;
- const objs=[...D.objects].sort((a,b)=>(a.catalogue==="not catalogued")-(b.catalogue==="not catalogued"));
+ const cc=D.objects.filter(isCatConf), heat=cc.length>HEAT_MIN, cells=heat?heatCells(cc,o=>hammer(o.ra,o.dec)[0],o=>hammer(o.ra,o.dec)[1],5):[];
+ if(heat) g+=heatSvg(cells,5,"viridis");
+ const objs=D.objects.filter(o=>!(heat&&isCatConf(o))).sort((a,b)=>(a.catalogue==="not catalogued")-(b.catalogue==="not catalogued"));
  g+=objs.map(o=>{const [x,y]=hammer(o.ra,o.dec), c=o.catalogue==="not catalogued"?"var(--new)":"var(--cat)";
-  const dot=o.verdict==="likely"?`<circle class="dot" cx="${x}" cy="${y}" r="5" fill="none" stroke="${c}" stroke-width="2"/>`
+  const dot=o.verdict==="likely"?ring(x,y,5,c,2)
    :`<circle class="dot" cx="${x}" cy="${y}" r="5" fill="${c}" stroke="var(--panel)" stroke-width="1.5"/>`;
   return `<g class="pt" data-id="${o.id}"><circle cx="${x}" cy="${y}" r="10" fill="transparent"/>${dot}</g>`}).join("");
  svg.innerHTML=g;
+ heatLegend($("#sky .leg"),heat?[[catConfLabel(),cc.length,heatMax(cells)]]:[]);
+ if(heat) heatTips(svg,cells,c=>heatNames(c,"confirmed catalogued detections"),"#skyTip","#skyWrap");
  const n=D.objects.length, nn=D.objects.filter(o=>o.catalogue==="not catalogued").length;
  $("#skyCount").textContent=`${n} shown (${nn} not catalogued) · ${D.searched.length} fields searched`;
  const tip=$("#skyTip"), byId=Object.fromEntries(D.objects.map(o=>[o.id,o]));
@@ -824,17 +1486,17 @@ async function drawSky(){
  const when=o=>new Date((o.t_ref-40587)*86400000).toISOString().slice(0,16).replace("T"," ");
  svg.querySelectorAll(".pt").forEach(el=>{const o=byId[el.dataset.id];
   el.onmousemove=ev=>{const r=$("#skyWrap").getBoundingClientRect();
-   tip.innerHTML=`<b>${esc(label(o))}</b><br>${VNAME[o.verdict]} · RA ${fmt(o.ra,3)} Dec ${o.dec>=0?"+":""}${fmt(o.dec,3)}<br>${when(o)} UTC · ${fmt(o.rate,3)}°/day<br><i>click to open</i>`;
+   tip.innerHTML=`<b>${esc(label(o))}</b><br>${vname(o)} · RA ${fmt(o.ra,3)} Dec ${o.dec>=0?"+":""}${fmt(o.dec,3)}<br>${when(o)} UTC · ${fmt(o.rate,3)}°/day<br><i>click to open</i>`;
    tip.style.display="block"; let lx=ev.clientX-r.left+14; if(lx>r.width-220) lx=ev.clientX-r.left-230;
    tip.style.left=lx+"px"; tip.style.top=(ev.clientY-r.top+12)+"px"};
   el.onmouseleave=()=>tip.style.display="none";
   el.onclick=()=>openCandidate(o)});
  $("#skyTable div").innerHTML=`<table><tr><th>Object</th><th>Verdict</th><th>RA</th><th>Dec</th><th>Epoch (UTC)</th><th>Rate °/day</th></tr>`+
-  D.objects.map(o=>`<tr><td>${esc(label(o))}</td><td>${VNAME[o.verdict]}</td><td>${fmt(o.ra,4)}</td><td>${fmt(o.dec,4)}</td><td>${when(o)}</td><td>${fmt(o.rate,3)}</td></tr>`).join("")+"</table>";
+  D.objects.map(o=>`<tr><td>${esc(label(o))}</td><td>${vname(o)}</td><td>${fmt(o.ra,4)}</td><td>${fmt(o.dec,4)}</td><td>${when(o)}</td><td>${fmt(o.rate,3)}</td></tr>`).join("")+"</table>";
 }
 async function openCandidate(o){
  $("#skyTip").style.display="none"; $("#plotTip").style.display="none";
- showTab(o.catalogue==="not catalogued"?"notcat":o.verdict); await load(false);
+ showTab(o.unreviewed?"all":o.catalogue==="not catalogued"?"notcat":o.verdict); await load(false);
  const i=items.findIndex(c=>c.id===o.id); if(i>=0){sel=i; renderList(); renderDetail()}}
 $("#skyNew").onchange=drawSky; $("#skyLikely").onchange=drawSky;
 // ---- plots: small SVG charts with a hover tip; points that are detections open them
@@ -849,7 +1511,7 @@ function frame(svg,o){ // o: x/y [lo,hi], xlog, ylog, flipX, xlab, ylab, ycats
  let g=`<defs><clipPath id="clip_${svg.id}"><rect x="${m.l}" y="${m.t}" width="${W}" height="${H}"/></clipPath></defs>`;
  const xt=o.xcats?o.xcats.map((c,i)=>[i,c]):(o.xticks||ticks(...o.x,o.xlog)).map(t=>[t,o.xfmt?o.xfmt(t):+t.toPrecision(3)]);
  for(const [t,l] of xt)g+=`<line class="grid" x1="${X(t)}" x2="${X(t)}" y1="${m.t}" y2="${m.t+H}"/><text class="lab" x="${X(t)}" y="${m.t+H+14}" text-anchor="middle">${esc(l)}</text>`;
- const yt=o.ycats?o.ycats.map((c,i)=>[i,c]):ticks(...o.y,o.ylog).map(t=>[t,+t.toPrecision(3)]);
+ const yt=o.ycats?o.ycats.map((c,i)=>[i,c]):(o.yticks||ticks(...o.y,o.ylog)).map(t=>[t,+t.toPrecision(3)]);
  for(const [t,l] of yt)g+=`<line class="grid" x1="${m.l}" x2="${m.l+W}" y1="${Y(t)}" y2="${Y(t)}"/><text class="lab" x="${m.l-6}" y="${Y(t)+4}" text-anchor="end">${esc(l)}</text>`;
  g+=`<line class="axis" x1="${m.l}" x2="${m.l+W}" y1="${m.t+H}" y2="${m.t+H}"/><line class="axis" x1="${m.l}" x2="${m.l}" y1="${m.t}" y2="${m.t+H}"/>`;
  if(o.xlab)g+=`<text class="ttl" x="${m.l+W/2}" y="${h-4}" text-anchor="middle">${o.xlab}</text>`;
@@ -863,6 +1525,34 @@ function tips(svg,items,label,click){
   el.onmouseleave=()=>tip.style.display="none";
   if(click){el.classList.add("click"); el.onclick=()=>click(it)}})}
 const pct=x=>x==null?"–":(100*x).toFixed(0)+"%";
+// ---- heatmaps: more than HEAT_MIN points of one kind are drawn as their density, on a log scale:
+// viridis (purple few, yellow many), or a grey background's one hue (more: darker)
+const HEAT_MIN=500;
+const VIRIDIS=["#440154","#482878","#3e4a89","#31688e","#26828e","#1f9e89","#35b779","#6ece58","#b5de2b","#fde725"];
+function viridis(t){const x=Math.min(1,Math.max(0,t))*(VIRIDIS.length-1), k=Math.min(VIRIDIS.length-2,Math.floor(x)), f=x-k;
+ const a=VIRIDIS[k], b=VIRIDIS[k+1], ch=(h,i)=>parseInt(h.slice(1+2*i,3+2*i),16);
+ return "#"+[0,1,2].map(i=>Math.round(ch(a,i)+(ch(b,i)-ch(a,i))*f).toString(16).padStart(2,"0")).join("")}
+function heatCells(pts,X,Y,cell){const m=new Map();
+ for(const p of pts){const x=X(p),y=Y(p); if(!isFinite(x)||!isFinite(y))continue;
+  const i=Math.floor(x/cell),j=Math.floor(y/cell),k=i+","+j; let c=m.get(k);
+  if(!c){c={i,j,n:0,items:[]};m.set(k,c)} c.n++; if(c.items.length<3)c.items.push(p)}
+ return [...m.values()]}
+function heatMax(cells){let mx=1;for(const c of cells)mx=Math.max(mx,c.n);return mx}
+function heatSvg(cells,cell,color,lo=0.14,hi=1,off=0){const L=Math.log(Math.max(2,heatMax(cells))); // off: where its cells start in heatTips' list
+ return cells.map((c,h)=>{const t=Math.log(c.n)/L, f=color==="viridis"?`fill="${viridis(t)}"`:`fill="${color}" fill-opacity="${(lo+(hi-lo)*Math.log(1+c.n)/Math.log(1+heatMax(cells))).toFixed(2)}"`;
+  return `<rect data-h="${h+off}" x="${(c.i*cell).toFixed(1)}" y="${(c.j*cell).toFixed(1)}" width="${cell}" height="${cell}" ${f}/>`}).join("")}
+// a ring (a likely detection) with a halo in the panel's colour, to stand out on a heatmap
+const ring=(x,y,r,c,w)=>`<circle cx="${x}" cy="${y}" r="${r}" fill="none" stroke="var(--panel)" stroke-width="${w+2.4}"/><circle class="dot" cx="${x}" cy="${y}" r="${r}" fill="none" stroke="${c}" stroke-width="${w}"/>`;
+function heatTips(svg,cells,label,tipSel,wrapSel){const tip=$(tipSel||"#plotTip"), wrap=$(wrapSel||"#plots");
+ svg.querySelectorAll("[data-h]").forEach(el=>{const c=cells[+el.dataset.h];
+  el.onmousemove=ev=>{const r=wrap.getBoundingClientRect(); tip.innerHTML=label(c); tip.style.display="block";
+   let lx=ev.clientX-r.left+14; if(lx>r.width-260) lx=ev.clientX-r.left-270; tip.style.left=lx+"px"; tip.style.top=(ev.clientY-r.top+12)+"px"};
+  el.onmouseleave=()=>tip.style.display="none"})}
+const heatNames=(c,what)=>`<b>${c.n} ${what}</b>`+(c.items.length?"<br>"+c.items.map(o=>esc(o.known_name||"catalogued asteroid")).join("<br>")+(c.n>c.items.length?`<br>and ${c.n-c.items.length} more`:""):"");
+// the legend: a shaded key in place of the dots when a heatmap is drawn
+function heatLegend(leg,keys){if(!leg)return; leg.querySelectorAll(".catdot").forEach(e=>e.hidden=keys.length>0);
+ const h=leg.querySelector(".heatleg"); if(h) h.innerHTML=keys.map(([what,n,mx,grey])=>`<i class="heatkey ${grey?"grey":"viridis"}"></i>${what} (${n}; number per cell, 1–${mx}${grey?"":": purple few, yellow many"})`).join(" &nbsp; ")}
+const isCatConf=o=>o.catalogue!=="not catalogued"&&o.verdict==="confirmed";
 function binLabel(b,unit){return b.lo==null?`below ${b.hi}${unit}`:b.hi==null?`${b.lo}${unit} and above`:`${b.lo}–${b.hi}${unit}`}
 function fracChart(svg,bins,o){
  const F=frame(svg,o); let g=F.g, path="";
@@ -882,35 +1572,51 @@ function motionChart(svg,M,zoom){
  if(x[0]<0&&x[1]>0)g+=`<line class="axis" x1="${F.X(0)}" x2="${F.X(0)}" y1="${F.Y(y[0])}" y2="${F.Y(y[1])}"/>`;
  if(y[0]<0&&y[1]>0)g+=`<line class="axis" x1="${F.X(x[0])}" x2="${F.X(x[1])}" y1="${F.Y(0)}" y2="${F.Y(0)}"/>`;
  if(ref){let d="";for(let k=0;k<=72;k++){const t=k/72*2*Math.PI;d+=(k?"L":"M")+F.X(ref.vl+5*ref.sl*Math.cos(t)).toFixed(1)+" "+F.Y(ref.vb+5*ref.sb*Math.sin(t)).toFixed(1)}g+=`<path class="ref" d="${d}"/>`}
- const order=os.map((o,i)=>i).sort((a,b)=>(os[a].catalogue==="not catalogued")-(os[b].catalogue==="not catalogued"));
+ const cc=os.filter(isCatConf), heat=cc.length>HEAT_MIN, cells=heat?heatCells(cc,o=>F.X(o.vl),o=>F.Y(o.vb),5):[];
+ if(heat) g+=heatSvg(cells,5,"viridis");
+ const order=os.map((o,i)=>i).filter(i=>!(heat&&isCatConf(os[i]))).sort((a,b)=>(os[a].catalogue==="not catalogued")-(os[b].catalogue==="not catalogued"));
  for(const i of order){const o=os[i], X=F.X(o.vl), Y=F.Y(o.vb), nw=o.catalogue==="not catalogued", c=nw?"var(--new)":"var(--cat)", r=nw?5.5:3.2;
-  const dot=o.verdict==="likely"?`<circle cx="${X}" cy="${Y}" r="${r}" fill="none" stroke="${c}" stroke-width="1.8"/>`:`<circle cx="${X}" cy="${Y}" r="${r}" fill="${c}" stroke="var(--panel)" stroke-width="1"/>`;
+  const dot=o.verdict==="likely"?ring(X,Y,r,c,1.8):`<circle cx="${X}" cy="${Y}" r="${r}" fill="${c}" stroke="var(--panel)" stroke-width="1"/>`;
   g+=`<g data-k="${i}"><circle cx="${X}" cy="${Y}" r="${nw?11:7}" fill="transparent"/>${dot}</g>`;
   if(nw&&(o.sigma||0)>(zoom?1.4:5))g+=`<text class="ttl" x="${X+7}" y="${Y-6}">#${o.id}</text>`}
  svg.innerHTML=g+"</g>";
- tips(svg,os,o=>`<b>${esc(catLabelM(o))}</b> #${o.id}${o.class?" · "+o.class:""}<br>${VNAME[o.verdict]} · ${fmt(o.rate,3)}°/day at PA ${fmt(o.pa,0)}°<br>arc ${arcSpan(o)} (${o.n_frames} frames)<br>`+
-  `${fmt(o.vl,3)}°/day along, ${fmt(o.vb,3)}°/day across the ecliptic`+(o.sigma!=null?`<br>${fmt(o.sigma,1)}σ from the main belt`:"")+"<br><i>click to open</i>",openCandidate)}
+ tips(svg,os,o=>`<b>${esc(catLabelM(o))}</b> #${o.id}${o.class?" · "+o.class:""}<br>${vname(o)} · ${fmt(o.rate,3)}°/day at PA ${fmt(o.pa,0)}°<br>arc ${arcSpan(o)} (${o.n_frames} frames)<br>`+
+  `${fmt(o.vl,3)}°/day along, ${fmt(o.vb,3)}°/day across the ecliptic`+(o.sigma!=null?`<br>${fmt(o.sigma,1)}σ from the main belt`:"")+"<br><i>click to open</i>",openCandidate);
+ if(!heat) return null; // else the legend's key
+ heatTips(svg,cells,c=>heatNames(c,"confirmed catalogued detections"));
+ return [catConfLabel(),cc.length,heatMax(cells)]}
 function astromCharts(A){
  const pix=A.pixel, lim=2.2*pix, os=A.objects.map(o=>({...o,catalogue:"catalogued"}));
+ const cc=os.filter(isCatConf), heat=cc.length>HEAT_MIN, fheat=A.frames.length>HEAT_MIN, keys=[];
  let F=frame($("#aSky"),{x:[-lim,lim],y:[-lim,lim],flipX:true,xlab:"ΔRA cos Dec (″)",ylab:"ΔDec (″)"}), g=F.g+`<g ${F.clip}>`;
- g+=`<path fill="var(--field)" d="${A.frames.map(([a,b])=>`M${F.X(a).toFixed(1)} ${F.Y(b).toFixed(1)}h1.6v1.6h-1.6z`).join("")}"/>`;
+ let fcells=[], cells=[];
+ if(fheat){fcells=heatCells(A.frames,f=>F.X(f[0]),f=>F.Y(f[1]),5); g+=heatSvg(fcells,5,"var(--mute)",0.08,0.55); keys.push(["each observation",A.frames.length,heatMax(fcells),true])}
+ else g+=`<path fill="var(--field)" d="${A.frames.map(([a,b])=>`M${F.X(a).toFixed(1)} ${F.Y(b).toFixed(1)}h1.6v1.6h-1.6z`).join("")}"/>`;
+ if(heat){cells=heatCells(cc,o=>F.X(o.dra),o=>F.Y(o.ddec),5); g+=heatSvg(cells,5,"viridis",0.14,1,fcells.length); keys.push(["each confirmed detection (median of its frames)",cc.length,heatMax(cells)])}
  let d="";for(let k=0;k<=72;k++){const t=k/72*2*Math.PI;d+=(k?"L":"M")+F.X(pix*Math.cos(t)).toFixed(1)+" "+F.Y(pix*Math.sin(t)).toFixed(1)}
  g+=`<path class="ref" d="${d}"/>`;
- g+=os.map((o,i)=>`<g data-k="${i}"><circle cx="${F.X(o.dra)}" cy="${F.Y(o.ddec)}" r="7" fill="transparent"/><circle cx="${F.X(o.dra)}" cy="${F.Y(o.ddec)}" r="2.8" fill="var(--cat)" stroke="var(--panel)" stroke-width="0.8"/></g>`).join("");
- $("#aSky").innerHTML=g+"</g>";
+ const adot=(o,i,x,y)=>heat&&isCatConf(o)?"":o.verdict==="likely"?`<g data-k="${i}"><circle cx="${x}" cy="${y}" r="7" fill="transparent"/>${ring(x,y,3.2,"var(--cat)",1.5)}</g>`
+  :`<g data-k="${i}"><circle cx="${x}" cy="${y}" r="7" fill="transparent"/><circle cx="${x}" cy="${y}" r="2.8" fill="var(--cat)" stroke="var(--panel)" stroke-width="0.8"/></g>`;
+ g+=os.map((o,i)=>adot(o,i,F.X(o.dra),F.Y(o.ddec))).join("");
+ $("#aSky").innerHTML=g+"</g>"; heatLegend($("#aLeg"),keys);
+ if(fheat||heat){const all=[...fcells.map(c=>({...c,f:1})),...cells];
+  heatTips($("#aSky"),all,c=>c.f?`<b>${c.n} observations</b>`:heatNames(c,"confirmed detections"))}
  const lab=o=>`<b>${esc(o.known_name||"catalogued asteroid")}</b> #${o.id}${o.class?" · "+o.class:""}<br>ΔRA ${fmt(o.dra,2)}″ ΔDec ${fmt(o.ddec,2)}″ (median of ${o.n_obs} frames)<br>track score ${fmt(o.score,1)} · ephemeris ±${fmt(o.eph_err,2)}″<br><i>click to open</i>`;
  tips($("#aSky"),os,lab,openCandidate);
  const sc=os.map(o=>o.score), ymax=Math.max(pix*1.3,...os.map(o=>o.sep)), xr=[Math.min(...sc,10)*0.9,Math.max(...sc,20)*1.1];
  F=frame($("#aScore"),{x:xr,xlog:true,y:[0,ymax],xlab:"track score",ylab:"offset (″)"}); g=F.g;
  g+=`<line class="ref" x1="${F.X(xr[0])}" x2="${F.X(xr[1])}" y1="${F.Y(pix)}" y2="${F.Y(pix)}"/>`;
- g+=os.map((o,i)=>`<g data-k="${i}"><circle cx="${F.X(o.score)}" cy="${F.Y(o.sep)}" r="7" fill="transparent"/><circle cx="${F.X(o.score)}" cy="${F.Y(o.sep)}" r="2.8" fill="var(--cat)" stroke="var(--panel)" stroke-width="0.8"/></g>`).join("");
+ let scells=[];
+ if(heat){scells=heatCells(cc,o=>F.X(o.score),o=>F.Y(o.sep),5); g+=heatSvg(scells,5,"viridis")}
+ g+=os.map((o,i)=>adot(o,i,F.X(o.score),F.Y(o.sep))).join("");
  $("#aScore").innerHTML=g; tips($("#aScore"),os,lab,openCandidate);
+ if(heat) heatTips($("#aScore"),scells,c=>heatNames(c,"confirmed detections"));
  const s=A.stats;
- $("#aStats").textContent=s?`The confirmed${$("#plLikely").checked?" and likely":""} catalogued detections against the catalogue (SkyBoT, shifted to the spacecraft), ${s.n_obs} observations of ${os.length} detections: `+
+ $("#aStats").textContent=s?`The ${allOn()?"confirmed, likely and not reviewed":"confirmed"+($("#plLikely").checked?" and likely":"")} catalogued detections against the catalogue (SkyBoT, shifted to the spacecraft), ${s.n_obs} observations of ${os.length} detections: `+
   `median offset ΔRA ${s.median_dra>=0?"+":""}${s.median_dra}″, ΔDec ${s.median_ddec>=0?"+":""}${s.median_ddec}″; RMS ${s.rms_dra}″ and ${s.rms_ddec}″; 68% within ${s.p68}″, 95% within ${s.p95}″. `+
   `${A.loose_ephemeris} left out, their ephemeris worse than ${A.max_eph_err}″. These are the positions an MPC submission gives.`:"No catalogued detections with a verdict yet."}
 function galleryCards(G){
- $("#gal").innerHTML=G.length?G.map((o,i)=>`<div class="gcard" data-g="${i}"><div class="gh"><b>#${o.id}</b><span class="pill ${o.verdict}">${VNAME[o.verdict]}</span>`+
+ $("#gal").innerHTML=G.length?G.map((o,i)=>`<div class="gcard" data-g="${i}"><div class="gh"><b>#${o.id}</b><span class="pill ${o.verdict}">${vname(o)}</span>`+
   (o.sigma!=null?`<span class="sig">${fmt(o.sigma,0)}σ from the main belt</span>`:"")+
   `<span>${fmt(o.rate,3)}°/day at PA ${fmt(o.pa,0)}°</span><span>arc ${arcSpan(o)}</span><span>RA ${fmt(o.ra,4)} Dec ${o.dec>=0?"+":""}${fmt(o.dec,4)}</span>`+
   `<span>${new Date((o.t_ref-40587)*86400000).toISOString().slice(0,16).replace("T"," ")} UTC</span><span>score ${fmt(o.score,1)}</span>`+
@@ -920,8 +1626,10 @@ function galleryCards(G){
 async function drawPlots(){
  const likely=$("#plLikely").checked;
  $("#plCount").textContent="Reading the visits…";
- document.querySelectorAll("#plots [data-png]").forEach(a=>a.href=`/plots/${a.dataset.png}.png?likely=${likely?1:0}`);
- const D=await api("/api/plots?likely="+(likely?1:0)), C=D.completeness;
+ document.querySelectorAll("#plots [data-png]").forEach(a=>a.href=`/plots/${a.dataset.png}.png?likely=${likely?1:0}${allQ()}`);
+ const D=await api("/api/plots?likely="+(likely?1:0)+allQ()), C=D.completeness;
+ document.querySelectorAll("#plots img.vimg").forEach(im=>{const n=im.dataset.v;
+  im.src=`/plots/${n}.png?likely=${likely?1:0}${allQ()}&t=${Date.now()}`; $("#vh-"+n).textContent=(D.value_headlines||{})[n]||""});
  $("#plCount").textContent=`${D.visits} visits searched · ${D.motion.objects.length} confirmed${likely?" or likely":""} detections · ${D.gallery.length} not catalogued`;
  document.querySelectorAll("#plots .minfr").forEach(e=>e.textContent=C.min_frames); document.querySelectorAll("#plots .floor").forEach(e=>e.textContent=C.snr_floor);
  $("#cTitle").textContent=`All ${C.n} on ≥${C.min_frames} frames (${C.found} found), by signal`;
@@ -935,8 +1643,8 @@ async function drawPlots(){
   const row=(b,l)=>`<tr><td style="text-align:left">${l}</td><td>${b.n}</td><td>${b.found}</td><td>${pct(b.frac)}</td><td>${pct(b.lo68)}–${pct(b.hi68)}</td></tr>`;
   $("#cTable").innerHTML=`<table><tr><th style="text-align:left">Bin</th><th>Asteroids</th><th>Found</th><th>Fraction</th><th>68%</th></tr>`+
    C.by_snr.map(b=>row(b,"signal "+binLabel(b,""))).join("")+C.by_rate.map(b=>row(b,"rate "+binLabel(b,"°/day"))).join("")+B.map(b=>row(b,b.class)).join("")+"</table>"}
- motionChart($("#mAll"),D.motion,false); motionChart($("#mZoom"),D.motion,true);
- galleryCards(D.gallery); astromCharts(D.astrometry); discChart(D.discovery);
+ const mk=motionChart($("#mAll"),D.motion,false); motionChart($("#mZoom"),D.motion,true); heatLegend($("#mLeg"),mk?[mk]:[]);
+ galleryCards(D.gallery); orbitCharts(D.orbits); astromCharts(D.astrometry); discChart(D.discovery);
  document.querySelectorAll("#plots .lk").forEach(e=>e.style.display=likely?"":"none");
  scoreCharts(D.scores); brightChart(D.brightness); galChart(D.galactic); eclCharts(D.ecliptic); solarChart(D.solar_system); progressCharts(D.progress);
 }
@@ -966,7 +1674,7 @@ function discChart(Dd){
   os.map(o=>`<tr class="click" data-c="${o.id}" data-v="${o.verdict}"><td style="text-align:left">${esc(o.known_name)}</td><td>${o.image}</td><td>${o.discovered}</td><td>${fmt(o.lag,1)}</td><td style="text-align:left">${o.source==="discovery"?"credited discovery":"designation"}</td><td style="text-align:left">${esc(o.who||"")}</td></tr>`).join("")+"</table>":`<div class="empty">None yet.</div>`;
  $("#dTable").querySelectorAll("tr[data-c]").forEach(tr=>tr.onclick=()=>openCandidate({id:+tr.dataset.c,verdict:tr.dataset.v,catalogue:"catalogued"}));
  clearTimeout(discChart.t);
- if(Dd.pending&&Dd.fetching) discChart.t=setTimeout(async()=>discChart(await api("/api/discovery?likely="+($("#plLikely").checked?1:0))),8000)}
+ if(Dd.pending&&Dd.fetching) discChart.t=setTimeout(async()=>discChart(await api("/api/discovery?likely="+($("#plLikely").checked?1:0)+allQ())),8000)}
 function bars(svg,vals,o){ // o: cats, color, tip(i), fmt, b
  const n=vals.length, top=Math.max(1e-9,...vals)*1.18, F=frame(svg,{x:[-0.5,n-0.5],y:[0,top],xcats:o.cats,xlab:o.xlab,ylab:o.ylab,b:o.b});
  const w=(F.X(1)-F.X(0))*0.78; let g=F.g;
@@ -992,7 +1700,7 @@ function brightChart(Bd){
  $("#bHist").innerHTML=g;
  tips($("#bHist"),n.map((v,i)=>i),i=>`<b>W3 ${e[i]}–${e[i+1]}</b><br>${n[i]} catalogued`);
  $("#bHist").querySelectorAll("[data-o]").forEach(el=>{el.dataset.k=el.dataset.o; delete el.dataset.o});
- const objTip=o=>`<b>#${o.id} ${esc(catLabelM(o))}</b><br>${VNAME[o.verdict]} · W3 ${fmt(o.mag,2)} · ${fmt(o.rate,3)}°/day · score ${fmt(o.score,1)}<br><i>click to open</i>`;
+ const objTip=o=>`<b>#${o.id} ${esc(catLabelM(o))}</b><br>${vname(o)} · W3 ${fmt(o.mag,2)} · ${fmt(o.rate,3)}°/day · score ${fmt(o.score,1)}<br><i>click to open</i>`;
  [...$("#bHist").querySelectorAll("g[data-k]")].slice(n.length).forEach(el=>{const o=os[+el.dataset.k], tip=$("#plotTip");
   el.onmousemove=ev=>{const r=$("#plots").getBoundingClientRect(); tip.innerHTML=objTip(o); tip.style.display="block"; tip.style.left=(ev.clientX-r.left+14)+"px"; tip.style.top=(ev.clientY-r.top+12)+"px"};
   el.onmouseleave=()=>tip.style.display="none"; el.classList.add("click"); el.onclick=()=>openCandidate(o)});
@@ -1011,20 +1719,77 @@ function eclCharts(E){
   g+=V.map((v,i)=>`<g data-k="${i}"><circle cx="${F.X(v.elon)}" cy="${F.Y(v[key])}" r="6" fill="transparent"/><circle cx="${F.X(v.elon)}" cy="${F.Y(v[key])}" r="2.6" fill="${c}"/></g>`).join("");
   svg.innerHTML=g;
   tips(svg,V,v=>`<b>field ${v.field}</b> · ${date(v.mjd)}<br>λ ${fmt(v.elon,1)}° β ${fmt(v.elat,1)}° · galactic |b| ${fmt(v.glat,1)}°<br>${v.crossing} catalogued on the field · ${v.cat} found · ${v.new} not catalogued`)})}
+const VSHORT={"population+thermal":"pop.+th","population":"pop.","flat+thermal":"flat+th","flat":"flat"};
+const rng=(x,d)=>x?`${fmt(x[2],d)} <span class="hint" style="margin:0">${fmt(x[1],d)}–${fmt(x[3],d)}</span>`:"–";
+function orbitCharts(O){
+ const os=O.objects, lim=5.8; $("#oTitle").textContent=`From ecliptic north (${os.length} fitted`+(O.unfitted?`; ${O.unfitted} without positions saved`:"")+")";
+ let F=frame($("#oTop"),{x:[-lim,lim],y:[-lim,lim],xlab:"x (AU, toward the vernal equinox)",ylab:"y (AU)"}), g=F.g+`<g ${F.clip}>`; const sc=F.X(1)-F.X(0);
+ for(const [nm,r] of Object.entries(O.planets)) g+=`<circle cx="${F.X(0)}" cy="${F.Y(0)}" r="${r*sc}" fill="none" stroke="${nm==="Earth"?"var(--mute)":"var(--line)"}"/><text class="lab" x="${F.X(0)+4}" y="${F.Y(r)-3}">${nm}</text>`;
+ g+=`<circle cx="${F.X(0)}" cy="${F.Y(0)}" r="6" fill="#eda100"/>`;
+ const neo=o=>o.likely_neo;
+ os.forEach((o,i)=>{ if(o.cloud) g+=`<path fill="var(--new)" opacity="0.35" d="${o.cloud.map(([x,y])=>`M${F.X(x).toFixed(1)} ${F.Y(y).toFixed(1)}m-1.5 0a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0-3 0`).join("")}"/>`;
+  if(o.path&&o.path.length) g+=`<g data-k="${i}"><path d="${o.path.map(([x,y],k)=>(k?"L":"M")+F.X(x).toFixed(1)+" "+F.Y(y).toFixed(1)).join("")}" fill="none" stroke="transparent" stroke-width="8"/>`+
+   `<path d="${o.path.map(([x,y],k)=>(k?"L":"M")+F.X(x).toFixed(1)+" "+F.Y(y).toFixed(1)).join("")}" fill="none" stroke="var(--new)" stroke-width="${neo(o)?2.2:1}" ${o.quality==="good"?"":'stroke-dasharray="4 3" opacity="0.6"'}/></g>`;
+  if(neo(o)&&o.cloud) g+=`<text class="ttl" x="${F.X(o.cloud[0][0])+7}" y="${F.Y(o.cloud[0][1])-6}">#${o.id}</text>`});
+ $("#oTop").innerHTML=g+"</g>";
+ const tip=o=>`<b>#${o.id}</b> · ${vname(o)} · ${fmt(o.rate,3)}°/day<br>a ${fmt(o.a&&o.a[2],2)} AU, e ${fmt(o.e&&o.e[2],2)}, i ${fmt(o.i&&o.i[2],1)}°`+
+  `<br>${fmt(o.r_helio&&o.r_helio[2],2)} AU from the Sun · P(NEO) ${pct(o.p_neo_pop)} with the population prior, ${pct(o.p_neo_flat)} flat<br>fit ${o.quality}: χ²/dof ${fmt(o.chi2/Math.max(o.dof,1),1)} on ${o.n} frames · ${VSHORT[o.variant]}`+(o.note?`<br>${o.note}`:"")+"<br><i>click to open</i>";
+ tips($("#oTop"),os,tip,openCandidate);
+ for(const [id,k,top0] of [["oAE","e",1],["oAI","i",null]]){
+  const top=top0||180;  // inclination: prograde 0-90°, retrograde 90-180°
+  F=frame($("#"+id),{x:[1,6],y:[0,top],xlab:id==="oAI"?"semi-major axis a (AU)":"",ylab:k==="e"?"e":"i (°)",b:id==="oAI"?40:22,
+   ...(k==="i"?{yticks:[0,30,60,90,120,150,180]}:{})});
+  const bgHeat=O.background.length>HEAT_MIN, bgCells=bgHeat?heatCells(O.background,b=>F.X(b[0]),b=>F.Y(k==="e"?b[1]:b[2]),5):[];
+  g=F.g+`<g ${F.clip}>`+(bgHeat?heatSvg(bgCells,5,"var(--mute)",0.08,0.5)
+   :`<path fill="var(--field)" d="${O.background.map(b=>`M${F.X(b[0]).toFixed(1)} ${F.Y(k==="e"?b[1]:b[2]).toFixed(1)}h1.5v1.5h-1.5z`).join("")}"/>`);
+  if(id==="oAE") heatLegend($("#pl-orbits .leg"),bgHeat?[["catalogued asteroids",O.background.length,heatMax(bgCells),true]]:[]);
+  if(k==="e"){let d="";for(let a=O.neo_q;a<=6.001;a+=0.05)d+=(d?"L":"M")+F.X(a).toFixed(1)+" "+F.Y(Math.max(0,1-O.neo_q/a)).toFixed(1);g+=`<path class="ref" d="${d}"/>`}
+  else g+=`<line class="ref" x1="${F.X(1)}" x2="${F.X(6)}" y1="${F.Y(90)}" y2="${F.Y(90)}"/>`+
+   `<text class="lab" x="${F.X(6)-4}" y="${F.Y(90)+12}" text-anchor="end">prograde</text><text class="lab" x="${F.X(6)-4}" y="${F.Y(90)-4}" text-anchor="end">retrograde</text>`;
+  os.forEach((o,i)=>{const a=o.a,y=o[k]; if(!a||!y)return; const x=Math.min(a[2],5.95), yy=Math.min(y[2],top*0.99), fill=o.quality==="good";
+   g+=`<line x1="${F.X(a[1])}" x2="${F.X(a[3])}" y1="${F.Y(y[2])}" y2="${F.Y(y[2])}" stroke="var(--new)" opacity="0.45"/><line x1="${F.X(a[2])}" x2="${F.X(a[2])}" y1="${F.Y(y[1])}" y2="${F.Y(y[3])}" stroke="var(--new)" opacity="0.45"/>`+
+    `<g data-k="${i}"><circle cx="${F.X(x)}" cy="${F.Y(yy)}" r="9" fill="transparent"/><circle cx="${F.X(x)}" cy="${F.Y(yy)}" r="4.5" fill="${fill?"var(--new)":"var(--panel)"}" stroke="var(--new)" stroke-width="1.8"/></g>`});
+  $("#"+id).innerHTML=g+"</g>"; tips($("#"+id),os,tip,openCandidate);
+  if(bgHeat) heatTips($("#"+id),bgCells,c=>`<b>${c.n} catalogued asteroids</b>`)}
+ $("#oTable").innerHTML=os.length?`<table><tr><th>#</th><th style="text-align:left">verdict</th><th>°/day</th><th>frames</th><th>arc</th><th>fit χ²/dof</th><th style="text-align:left">quality</th><th style="text-align:left">prior</th>`+
+  `<th>a (AU)</th><th>e</th><th>i (°)</th><th>q (AU)</th><th>from Sun (AU)</th><th>P(NEO) pop.</th><th>P(NEO) flat</th></tr>`+
+  os.map((o,i)=>`<tr><td><a href="#" data-o="${i}">${o.id}</a></td><td style="text-align:left">${vname(o)}</td><td>${fmt(o.rate,3)}</td><td>${o.n}</td><td>${fmtSpan(o.arc_h)}</td>`+
+   `<td>${fmt(o.chi2/Math.max(o.dof,1),1)}</td><td style="text-align:left">${o.quality}</td><td style="text-align:left" title="${esc(o.note||"")}">${VSHORT[o.variant]}${o.note?" *":""}</td>`+
+   `<td>${rng(o.a,2)}</td><td>${rng(o.e,2)}</td><td>${rng(o.i,1)}</td><td>${rng(o.q,2)}</td><td>${rng(o.r_helio,2)}</td><td>${pct(o.p_neo_pop)}</td><td>${pct(o.p_neo_flat)}</td></tr>`).join("")+
+  `</table><div class="hint">* the population prior can't place this orbit: the flat-prior fit is shown.</div>`:"<div class=hint>No orbits yet.</div>";
+ $("#oTable").querySelectorAll("a[data-o]").forEach(a=>a.onclick=ev=>{ev.preventDefault();openCandidate(os[+a.dataset.o])});
+ const V=O.validation.filter(r=>r.n>=20), few=O.validation.filter(r=>r.n<20).map(r=>r.variant), pc=x=>x==null?"–":pct(x);
+ let h=V.length?`<table><tr><th style="text-align:left">prior</th><th>asteroids</th><th>a error</th><th>a in 68% / 95%</th><th>e error</th><th>e in 68% / 95%</th><th>i error (°)</th><th>i in 68% / 95%</th><th>false NEO</th></tr>`+
+  V.map(r=>`<tr><td style="text-align:left">${r.variant}</td><td>${r.n}</td><td>${fmt(r.a_err,2)}</td><td>${pc(r.a_in68)} / ${pc(r.a_in95)}</td><td>${fmt(r.e_err,3)}</td><td>${pc(r.e_in68)} / ${pc(r.e_in95)}</td>`+
+   `<td>${fmt(r.i_err,2)}</td><td>${pc(r.i_in68)} / ${pc(r.i_in95)}</td><td>${pc(r.false_neo)}</td></tr>`).join("")+"</table>":"<div class=hint>No catalogued orbits to compare with yet (neowise orbit-prior).</div>";
+ if(few.length) h+=`<div class="hint">Not shown, fewer than 20 catalogued asteroids with both the fit and a catalogued orbit yet: ${few.join(", ")}.</div>`;
+ if(O.r_helio.length) h+=`<h3>Distance from the Sun, with and without the thermal colour</h3><table><tr><th style="text-align:left">prior</th><th>asteroids</th><th>median error</th><th>68% range width</th><th>in 68% / 95%</th></tr>`+
+  O.r_helio.map(r=>`<tr><td style="text-align:left">${r.variant}</td><td>${r.n}</td><td>${pct(r.err)}</td><td>${pct(r.width68)}</td><td>${pc(r.in68)} / ${pc(r.in95)}</td></tr>`).join("")+"</table>";
+ const Q=O.quality; if(Object.keys(Q).length) h+=`<h3>Fit quality</h3><table><tr><th style="text-align:left"></th><th>fits</th><th>frames (median)</th><th>χ²/dof (median)</th><th>good</th><th>fair</th><th>poor</th><th>with W4 colour</th></tr>`+
+  Object.entries(Q).map(([k,q])=>`<tr><td style="text-align:left">${k}</td><td>${q.n}</td><td>${fmt(q.n_obs_median,0)}</td><td>${fmt(q.red_chi2_median,2)}</td><td>${q.good}</td><td>${q.fair}</td><td>${q.poor}</td><td>${q.thermal}</td></tr>`).join("")+"</table>";
+ const T=O.thermal_cal; if(T) h+=`<div class="hint">Thermal model check, ${T.n} catalogued asteroids with W4 measured: measured W3/W4 ratio over the model's at their catalogued distance, median ${fmt(T.median,2)} (68% of them ${fmt(T.p16,2)}–${fmt(T.p84,2)}).</div>`;
+ $("#oVal").innerHTML=h}
 function solarChart(P){
  const lim=5.8, F=frame($("#solar"),{x:[-lim,lim],y:[-lim,lim],xlab:"x (AU)",ylab:"y (AU)"});
  let g=F.g+`<g ${F.clip}>`; const sc=F.X(1)-F.X(0);
  for(const [nm,r] of Object.entries(P.planets)) g+=`<circle cx="${F.X(0)}" cy="${F.Y(0)}" r="${r*sc}" fill="none" stroke="${nm==="Earth"?"var(--mute)":"var(--line)"}"/><text class="lab" x="${F.X(0)+4}" y="${F.Y(r)-3}">${nm}</text>`;
- g+=`<path fill="var(--field)" d="${P.context.map(([x,y])=>`M${F.X(x).toFixed(1)} ${F.Y(y).toFixed(1)}h1.5v1.5h-1.5z`).join("")}"/>`;
+ const keys=[], ctxHeat=P.context.length>HEAT_MIN, ctxCells=ctxHeat?heatCells(P.context,p=>F.X(p[0]),p=>F.Y(p[1]),5):[];
+ if(ctxHeat){g+=heatSvg(ctxCells,5,"var(--mute)",0.06,0.45); keys.push(["on a searched field",P.context.length,heatMax(ctxCells),true])}
+ else g+=`<path fill="var(--field)" d="${P.context.map(([x,y])=>`M${F.X(x).toFixed(1)} ${F.Y(y).toFixed(1)}h1.5v1.5h-1.5z`).join("")}"/>`;
  if(P.earth.length) g+=`<path d="${P.earth.map(([x,y],i)=>(i?"L":"M")+F.X(x).toFixed(1)+" "+F.Y(y).toFixed(1)).join("")}" fill="none" stroke="var(--ink)" stroke-width="3"/>`;
  g+=`<circle cx="${F.X(0)}" cy="${F.Y(0)}" r="6" fill="#eda100"/>`;
  const col={"main belt":"var(--cat)","Cybele, Hilda, Trojan":"var(--aqua)","NEA, Mars-crosser":"var(--new)"}, os=P.objects;
- const order=os.map((o,i)=>i).sort((a,b)=>(os[a].group!=="main belt")-(os[b].group!=="main belt"));
- for(const i of order){const o=os[i], big=o.group!=="main belt";
-  g+=`<g data-k="${i}"><circle cx="${F.X(o.x)}" cy="${F.Y(o.y)}" r="${big?10:6}" fill="transparent"/><circle cx="${F.X(o.x)}" cy="${F.Y(o.y)}" r="${big?5:2.6}" fill="${col[o.group]||"var(--mute)"}" stroke="var(--panel)" stroke-width="${big?1.2:0.6}"/></g>`;
+ const mbc=o=>o.group==="main belt"&&o.verdict==="confirmed", mb=os.filter(mbc), heat=mb.length>HEAT_MIN, cells=heat?heatCells(mb,o=>F.X(o.x),o=>F.Y(o.y),5):[];
+ if(heat){g+=heatSvg(cells,5,"viridis",0.14,1,ctxCells.length); keys.unshift(["main belt, confirmed",mb.length,heatMax(cells)])}
+ const order=os.map((o,i)=>i).filter(i=>!(heat&&mbc(os[i]))).sort((a,b)=>(os[a].group!=="main belt")-(os[b].group!=="main belt"));
+ for(const i of order){const o=os[i], big=o.group!=="main belt", c=col[o.group]||"var(--mute)";
+  g+=`<g data-k="${i}"><circle cx="${F.X(o.x)}" cy="${F.Y(o.y)}" r="${big?10:6}" fill="transparent"/>`+(o.verdict==="likely"
+   ?`${ring(F.X(o.x),F.Y(o.y),big?5:3.2,c,1.5)}</g>`
+   :`<circle cx="${F.X(o.x)}" cy="${F.Y(o.y)}" r="${big?5:2.6}" fill="${c}" stroke="var(--panel)" stroke-width="${big?1.2:0.6}"/></g>`);
   if(o.group==="NEA, Mars-crosser") g+=`<text class="ttl" x="${F.X(o.x)+7}" y="${F.Y(o.y)-6}">${esc(o.known_name||"")}</text>`}
- $("#solar").innerHTML=g+"</g>";
- tips($("#solar"),os,o=>`<b>${esc(o.known_name||"catalogued asteroid")}</b> #${o.id} · ${o.orbit}<br>${fmt(o.r,2)} AU from the Sun, ${fmt(o.dist,2)} AU from WISE<br>${new Date((o.mjd-40587)*86400000).toISOString().slice(0,10)} · ${VNAME[o.verdict]}<br><i>click to open</i>`,openCandidate)}
+ $("#solar").innerHTML=g+"</g>"; heatLegend($("#ssLeg"),keys);
+ if(heat||ctxHeat) heatTips($("#solar"),[...ctxCells.map(c=>({...c,f:1})),...cells],c=>c.f?`<b>${c.n} catalogued asteroids on searched fields</b>`:heatNames(c,"main-belt asteroids found (confirmed)"));
+ tips($("#solar"),os,o=>`<b>${esc(o.known_name||"catalogued asteroid")}</b> #${o.id} · ${o.orbit}<br>${fmt(o.r,2)} AU from the Sun, ${fmt(o.dist,2)} AU from WISE<br>${new Date((o.mjd-40587)*86400000).toISOString().slice(0,10)} · ${vname(o)}<br><i>click to open</i>`,openCandidate)}
 function progressCharts(P){
  const V=P.visits; if(!V.length){$("#pV").textContent="No visits searched yet";return}
  const t=V.map(v=>Date.parse(v[0])), t0=t[0], t1=Math.max(Date.now(),t[t.length-1]);
@@ -1042,27 +1807,60 @@ function progressCharts(P){
   g+=`<path d="${d}" fill="none" stroke="${c}" stroke-width="2"/>`;
   svg.innerHTML=g; tips(svg,idle,iv=>`<b>${iv.k}</b><br>${when(iv.a)} – ${iv.open?"now":when(iv.b)}`)})}
 $("#plLikely").onchange=drawPlots;
+function allOn(){return $("#allOn").checked}
+function catConfLabel(){return allOn()?"catalogued, confirmed or not reviewed":"confirmed, catalogued"}
+function allQ(){return allOn()?"&all=1":""}
+function setAll(on,redraw){
+ $("#allOn").checked=on; try{localStorage.setItem("neofind.all",on?"1":"0")}catch(e){}
+ for(const id of ["#skyLikely","#plLikely"]){const b=$(id); b.disabled=on; b.parentElement.title=on?"Included: Include not reviewed (top) shows every detection not discarded":""}
+ $("#reportBtn").href="/report.pdf?likely=1"+allQ();
+ if(redraw){if(view==="skymap")drawSky(); else if(view==="plots")drawPlots()}}
+$("#allOn").onchange=()=>setAll(allOn(),true);
+(()=>{let on=false; try{on=localStorage.getItem("neofind.all")==="1"}catch(e){} setAll(on,false)})();
 $("#pauseBtn").onclick=async()=>{const a=$("#pauseBtn").dataset.a; await api("/api/control",{action:a});
  toast(a==="pause"?"Pausing: the GPU is freed within seconds":"Resumed"); refreshState()};
 const lines=v=>v.split("\n").map(x=>x.trim()).filter(Boolean);
 const esc=v=>String(v).replace(/&/g,"&amp;").replace(/</g,"&lt;");
-$("#reportBtn").onclick=()=>toast("Making the PDF report: it downloads in about 10 seconds");
+$("#gameOn").onchange=async e=>{showScore(await api("/api/game",{enabled:e.target.checked}));
+ reveal=null; toast(e.target.checked?"Score & reveal on: after each verdict you'll see what it was":"Score & reveal off");
+ if(isBlind(view))load(true)};
+$("#reportBtn").onclick=()=>toast(allOn()?"Making the PDF report with every detection not discarded: it takes a minute or two":"Making the PDF report: it downloads in about 10 seconds");
 $("#exportBtn").onclick=async()=>{const m=await api("/api/mpc");
  $("#mSub").value=m.submitter; $("#mInst").value=m.institution; $("#mMeas").value=m.measurers.join("\n");
  $("#mObs").value=m.observers.join("\n"); $("#mCom").value=m.comments.join("\n"); $("#mLikely").checked=!!m.include_likely;
+ $("#mPre").checked=!!m.include_precoveries; $("#mSky").checked=!!m.include_skybot_only; $("#mAllPre").checked=!!m.include_all_precoveries;
  $("#mpcOut").innerHTML=""; $("#mpcDlg").showModal()};
 $("#mpcGo").onclick=async()=>{const o=$("#mpcOut");
  if(!$("#mSub").value.trim()){o.innerHTML='<span class="bad">The MPC needs a submitter name.</span>';return}
  o.textContent="Writing…";
  try{const r=await api("/api/export",{submitter:$("#mSub").value.trim(),institution:$("#mInst").value.trim(),
    measurers:lines($("#mMeas").value),observers:lines($("#mObs").value),comments:lines($("#mCom").value),
-   include_likely:$("#mLikely").checked});
-  let h=r.path?`Wrote ${r.observations} observations of ${r.objects} object(s): <a href="/mpc/${r.file}" download>${esc(r.file)}</a>
+   include_likely:$("#mLikely").checked,include_precoveries:$("#mPre").checked,include_skybot_only:$("#mSky").checked,include_all_precoveries:$("#mAllPre").checked});
+  let h=r.path?`Wrote ${r.observations} observations of ${r.objects} object(s)${r.precoveries?` (${r.precoveries} of them precoveries)`:""}: <a href="/mpc/${r.file}" download>${esc(r.file)}</a>
    (and <a href="/mpc/${r.file.replace(/psv$/,"csv")}" download>the list of what is in it</a>), in ${esc(r.path.replace(/[^/]*$/,""))}`
-   :r.problems.length?"Not written:":"Nothing to export: no confirmed"+($("#mLikely").checked?" or likely":"")+" detections that are not catalogued.";
+   :r.problems.length?"Not written:":"Nothing to export: no confirmed"+($("#mLikely").checked?" or likely":"")+" detections that are not catalogued"+($("#mPre").checked?", and no precoveries to report":"")+".";
   if(r.problems.length) h+=`<div class="bad">${r.problems.slice(0,8).map(esc).join("<br>")}</div>`;
   if(r.skipped.length) h+=`<div class="bad">Skipped (FITS files missing): ${r.skipped.map(esc).join("<br>")}</div>`;
   o.innerHTML=h}catch(e){o.innerHTML=`<span class="bad">Export failed: ${esc(e.message)}</span>`}};
-load(false); setInterval(refreshState,5000); setInterval(()=>{if(view==="todo"&&!items.length)load(false)},30000);
+if(me) $("#meName").textContent=me; else askMe();
+load(false); setInterval(refreshState,5000); setInterval(()=>{if(isBlind(view)&&!items.length)load(false)},30000);
 </script></body></html>
 """
+
+
+def _value_cards() -> tuple:
+    """The Plots tab's "What it's worth" cards (``value``: drawn on the
+    server, PNGs) and their links."""
+    import html
+    from .value import DESCRIPTIONS, NAMES, SHORT, TITLES
+    cards = ['<h2 class="group">What it\'s worth</h2>']
+    for n in NAMES:
+        t = html.escape(TITLES[n])
+        cards.append(f'<div class="card" id="pl-{n}"><h2>{t}</h2><div class="hint">{html.escape(DESCRIPTIONS[n])}</div>'
+                     f'<p><b id="vh-{n}"></b></p><img class="vimg" data-v="{n}" alt="{t}">'
+                     f'<div class="leg"><a class="act" data-png="{n}" download>Download PNG</a></div></div>')
+    nav = "".join(f'<a href="#pl-{n}">{html.escape(SHORT[n])}</a>' for n in NAMES)
+    return "\n ".join(cards), nav
+
+
+PAGE = PAGE.replace("<!--VALUE-->", _value_cards()[0]).replace("<!--VALUENAV-->", _value_cards()[1])

@@ -32,6 +32,16 @@ systemctl --user enable --now neofind-campaign neofind-reviewer
 loginctl enable-linger $USER   # start at boot and keep running after logout
 ```
 
+The P(real) ranking's daily update (`neofind-rank.timer`, 01:00 UTC =
+20:00 Toronto) measures new visits on their images while their W3 FITS
+are still here, then retrains and rescores (CPU only, lowest priority):
+
+```
+cp scripts/neofind-rank.service scripts/neofind-rank.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now neofind-rank.timer
+```
+
 Only one campaign can run on a folder at a time. If one was started by hand,
 stop it first (`.venv/bin/python -m neowise campaign stop ~/neofind/campaign_w3w4`
 and wait for `campaign status` to say "not running"), or the service will
@@ -51,6 +61,8 @@ refuse to start.
 | Service state | `systemctl --user status neofind-campaign` |
 | Stop / start the campaign | `systemctl --user stop neofind-campaign` / `systemctl --user start neofind-campaign` |
 | Restart the review page | `systemctl --user restart neofind-reviewer` |
+| P(real) daily update: next run, run now, log | `systemctl --user list-timers neofind-rank.timer` / `systemctl --user start neofind-rank` / `tail ~/neofind/rank_daily.out` |
+| Turn off the daily P(real) update | `systemctl --user disable --now neofind-rank.timer` |
 | Turn it off for good | `systemctl --user disable --now neofind-campaign neofind-reviewer` |
 
 Pause/resume is the way to borrow the GPU: the service keeps running but
@@ -66,8 +78,13 @@ systemctl --user daemon-reload
 systemctl --user restart neofind-campaign
 ```
 
-Keep `--wide-share 0.25`: without it the fields beyond ±10° stay queued
-but are never searched.
+Keep `--wide-share` above 0: without it the fields beyond ±10° stay queued
+but are never searched. 0.83 (since 9 Dec 2026; 0.25 before) gives each band
+time in proportion to its fields (94,446 of the 114,158 lie beyond ±10°), so
+every field gets about equal weight. The share is counted from the `meta`
+key `wide_since`; when changing it, set that to the time of the change
+(the previous value is kept as `wide_since_<old share>`), or the band that
+was behind gets all the time until the totals catch up.
 
 Other options for `ExecStart` (see `python -m neowise campaign --help`):
 
@@ -76,4 +93,16 @@ Other options for `ExecStart` (see `python -m neowise campaign --help`):
 - `--hours 9-18`, `--tz America/Toronto`: active hours and their time zone.
 - `--gpu-limit 0.8`: share of the GPU searches may use.
 - `--jobs 2`: searches at a time.
+- `--fetchers 3`: visits downloaded at a time (4 connections to IRSA each;
+  SkyBoT gets at most 4 queries at once whatever the number).
 - `--keep-fits`: keep every visit's images (about 40 MB each).
+
+Orbits: each search ends with `neowise orbit`, which saves per-frame
+astrometry, spacecraft positions and W4 photometry and fits ranging orbits
+(see `neowise/orbit.py`). The population prior it uses is
+`orbit_prior.json` in the campaign directory; refresh it now and then with
+
+    ~/source/NEOfind/.venv/bin/python -m neowise orbit-prior ~/neofind/campaign_w3w4
+
+(it asks JPL's Small-Body Database for the catalogued orbits of asteroids
+the campaign detected, sending only their numbers; answers are cached).

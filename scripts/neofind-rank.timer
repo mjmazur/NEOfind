@@ -1,0 +1,11 @@
+# Daily at 01:00 UTC (20:00 Toronto, after the campaign's hours); a run
+# missed while the machine was off happens at the next boot.
+[Unit]
+Description=Daily NEOfind P(real) update
+
+[Timer]
+OnCalendar=*-*-* 01:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

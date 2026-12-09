@@ -139,18 +139,23 @@ def attach_verdicts(doc: dict, verdicts: List[dict]) -> None:
                 break
 
 
-def set_verdict(verdicts: List[dict], doc: dict, i: int, verdict: str, note: str = "") -> dict:
+def set_verdict(verdicts: List[dict], doc: dict, i: int, verdict: str, note: str = "",
+                reviewer: Optional[str] = None, reviews: Optional[List[dict]] = None) -> dict:
     """Record ``verdict`` (one of ``VERDICTS``) for detection ``i``,
-    replacing any earlier verdict on the same object."""
+    replacing any earlier verdict on the same object. ``reviewer``: who
+    (initials; default the login name); ``reviews``: each reviewer's own
+    verdict, when several judged it."""
     if verdict not in VERDICTS:
         raise ValueError(verdict)
     d = doc["detections"][i]
     tol = MATCH_TOL_PX * doc["stats"]["pixel_scale_arcsec"]
     verdicts[:] = [v for v in verdicts if not _same_object(v, d, tol)]
-    v = {"verdict": verdict, "note": note, "reviewer": getpass.getuser(),
+    v = {"verdict": verdict, "note": note, "reviewer": reviewer or getpass.getuser(),
          "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
          "status": d.get("status"), "score": round(d["score"], 2), "mag": d.get("mag"),
          "rate_deg_day": d["rate_deg_day"], "pa_deg": d["pa_deg"], "positions": _positions(d)}
+    if reviews:
+        v["reviews"] = reviews
     verdicts.append(v)
     d["review"] = {k: v[k] for k in ("verdict", "note", "reviewer", "time")}
     return v
@@ -273,28 +278,102 @@ def stamps(frames, d: dict, half: int = 12, scale_arcsec: float = None):
     return out
 
 
+CLIP = 3.0  # per-pixel clip of the stack, in noise sigmas
+MASK_R = 4  # px: the noise of a stamp is measured outside this radius (the mover)
+
+
+def stamp_sigma(a, r: float = MASK_R) -> float:
+    """Robust noise of a stamp, outside radius ``r`` of its centre; nan if too few pixels."""
+    h = a.shape[0] // 2
+    yy, xx = np.mgrid[:a.shape[0], :a.shape[1]]
+    v = a[(np.hypot(yy - h, xx - h) > r) & np.isfinite(a)]
+    if v.size < 20:
+        return float("nan")
+    return 1.4826 * float(np.median(np.abs(v - np.median(v))))
+
+
+def psf_smooth(a, fwhm_px: float):
+    """``a`` convolved with a Gaussian of the PSF's FWHM (a matched filter,
+    so a source shows at its detection significance), masked pixels left
+    out (nan where most of the kernel is masked)."""
+    from scipy import ndimage
+    s = fwhm_px / 2.3548
+    good = np.isfinite(a).astype(np.float64)
+    num = ndimage.gaussian_filter(np.nan_to_num(a), s)
+    den = ndimage.gaussian_filter(good, s)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(den > 0.5, num / den, np.nan)
+
+
+def _clipped_stack(diffs: np.ndarray, sig: np.ndarray):
+    """Inverse-variance weighted mean of ``diffs`` (n, ny, nx), pixels
+    further than ``CLIP`` sigma (each frame's noise, or the frames' spread
+    if larger) from the per-pixel median left out."""
+    w = (1.0 / sig ** 2)[:, None, None]
+    with np.errstate(invalid="ignore"):
+        med = np.nanmedian(diffs, axis=0)
+        spread = 1.4826 * np.nanmedian(np.abs(diffs - med), axis=0)
+        ok = np.isfinite(diffs) & (np.abs(diffs - med) <= CLIP * np.maximum(spread, sig[:, None, None]))
+        wt = np.where(ok, w, 0.0).sum(axis=0)
+        return np.where(wt > 0, np.where(ok, diffs * w, 0.0).sum(axis=0) / np.where(wt > 0, wt, 1.0), np.nan)
+
+
+def stack_panels(used, fwhm_px: float) -> list:
+    """The stack panels of a sheet from the used frames' stamps (k, image,
+    difference): [(label, image, difference, image sigma, difference
+    sigma)], all PSF-smoothed, each sigma measured on the panel itself
+    (the stacked differences share reference frames, so sigma/sqrt(n)
+    would understate it). The full stack, then the even and the odd frames
+    apart when there are at least 4."""
+    import warnings
+    good = [u for u in used if np.isfinite(stamp_sigma(u[2])) and stamp_sigma(u[2]) > 0]
+    if not good:
+        return []
+    imgs = np.array([u[1] for u in good])
+    diffs = np.array([u[2] for u in good])
+    sig = np.array([stamp_sigma(u[2]) for u in good])
+    sets = [(f"stack of {len(good)}", np.ones(len(good), bool))]
+    if len(good) >= 4:
+        idx = np.arange(len(good))
+        sets += [(f"even {int((idx % 2 == 0).sum())}", idx % 2 == 0), (f"odd {int((idx % 2 == 1).sum())}", idx % 2 == 1)]
+    out = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for label, sel in sets:
+            img = psf_smooth(np.nanmean(imgs[sel], axis=0), fwhm_px)
+            diff = psf_smooth(_clipped_stack(diffs[sel], sig[sel]), fwhm_px)
+            si, sd = stamp_sigma(img), stamp_sigma(diff)
+            out.append((label, img, diff, si if si > 0 else 1.0, sd if sd > 0 else 1.0))
+    return out
+
+
 def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
                 max_cols: int = 9, info: Optional[dict] = None, blind: bool = False) -> Path:
     """PNG contact sheet for detection ``i``: per frame, the image (upper)
     and the difference (lower) around the track, north up, marked at its
     position; frames the score didn't use have an orange border, masked
-    or off-frame pixels are dark blue. A last panel (green border) stacks
-    the used frames along the track: the stamps are centred on the track,
-    so their mean is a shift-and-stack, and a mover too faint to see in
-    any one frame (z ~ 2-4 each) shows there. ``info`` (``sheet_info``) is
+    or off-frame pixels are dark blue. Then (green border) the used frames
+    stacked along the track: the stamps are centred on the track, so their
+    mean is a shift-and-stack, and a mover too faint to see in any one
+    frame (z ~ 2-4 each) shows there. The stack is weighted by each frame's
+    noise, clipped per pixel, smoothed with the PSF (``stack_panels``) and
+    stretched by its own measured noise; two more panels (blue border)
+    stack the even and the odd frames apart: a real mover shows in both, an
+    artefact on one or two frames in one. ``info`` (``sheet_info``) is
     written under it: name, discovery date and site, V magnitude. ``blind``
     leaves out everything from the catalogue (status, name, ``info``), for
     a review that doesn't know which detections are catalogued objects."""
     import warnings
     from PIL import Image, ImageDraw
+    from .io import default_psf_fwhm_arcsec
 
     d = doc["detections"][i]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)  # all-nan medians off the frame edge
         st = stamps(frames, d, half, doc["stats"]["pixel_scale_arcsec"])
         used = [s for s in st if d["frames"][s[0]]["used"]]
-        stack = (np.nanmean([s[1] for s in used], axis=0), np.nanmean([s[2] for s in used], axis=0)) \
-            if used else None
+        fwhm_px = default_psf_fwhm_arcsec(frames[0]) / doc["stats"]["pixel_scale_arcsec"]
+        stacks = stack_panels(used, fwhm_px)
     vals = np.concatenate([s[2].ravel() for s in st] or [np.zeros(1)])
     vals = vals[np.isfinite(vals)]
     if vals.size:
@@ -303,7 +382,7 @@ def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
         sig = 1.0
     size = (2 * half + 1) * zoom
     head = 30
-    n_panels = len(st) + (stack is not None)
+    n_panels = len(st) + len(stacks)
     ncol = min(max(n_panels, 1), max_cols)
     nrow = max(1, math.ceil(n_panels / max_cols))
     lines = []
@@ -333,14 +412,18 @@ def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
     conf = (f"  {d['confirm_band']} {d['confirm_score']:.1f}" if d.get("confirm_score") is not None else "")
     dr.text((4, 15), f"RA {d['ra_deg']:.5f}  Dec {d['dec_deg']:+.5f}  {tag}{conf}", fill=(200, 200, 200))
 
-    def panel(n, label, img, diff, s, border=None):
+    def panel(n, label, img, diff, s, border=None, s_img=None, smooth=False):
         r, c = divmod(n, max_cols)
         x0, y0 = c * (size + 4), head + r * (2 * size + 22)
-        for row, (a, lo, hi) in enumerate(((img, -3 * s, 15 * s), (diff, -3 * s, 8 * s))):
+        si = s if s_img is None else s_img
+        ranges = (((img, -2 * si, 12 * si), (diff, -2 * s, 6 * s)) if smooth else
+                  ((img, -3 * si, 15 * si), (diff, -3 * s, 8 * s)))
+        for row, (a, lo, hi) in enumerate(ranges):
             u8 = (np.clip((np.nan_to_num(a, nan=lo) - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
             rgb = np.repeat(u8[::-1, :, None], 3, axis=2)
             rgb[np.isnan(a)[::-1]] = (20, 30, 70)  # masked / off the frame
-            canvas.paste(Image.fromarray(rgb).resize((size, size), Image.NEAREST), (x0, y0 + 12 + row * (size + 2)))
+            canvas.paste(Image.fromarray(rgb).resize((size, size), Image.BICUBIC if smooth else Image.NEAREST),
+                         (x0, y0 + 12 + row * (size + 2)))
             yy = y0 + 12 + row * (size + 2)
             cx, cy = x0 + size / 2, yy + size / 2
             for a0, b0 in ((-3 * zoom - 6, -3 * zoom), (3 * zoom, 3 * zoom + 6)):
@@ -354,9 +437,10 @@ def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
         z = d["frames"][k]["z"]
         panel(n, f"{k}" + (f" z={z:.1f}" if z is not None else ""), img, diff, sig,
               None if d["frames"][k]["used"] else (255, 180, 0))
-    if stack is not None:
-        panel(len(st), f"stack of {len(used)}", stack[0], stack[1], sig / math.sqrt(len(used)), (60, 220, 90))
-        r, c = divmod(len(st), max_cols)
+    for j, (label, img, diff, s_img, s_diff) in enumerate(stacks):
+        panel(len(st) + j, label, img, diff, s_diff, (60, 220, 90) if j == 0 else (60, 160, 220), s_img, smooth=True)
+    if stacks:
+        r, c = divmod(len(st) + len(stacks) - 1, max_cols)
         x0, y0 = c * (size + 4), head + r * (2 * size + 22) + 2 * size + 18
         if x0 + 6 * max(map(len, lines or [""])) > W:  # keep the text on the sheet
             x0 = max(0, W - 6 * max(map(len, lines)) - 2)
