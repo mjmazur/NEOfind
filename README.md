@@ -1368,6 +1368,41 @@ beside it).
   **Scrambled** copies keep every artifact but no real linear motion, and
   stand in for asteroid-free nulls when calibrating false alarms.
 
+## Benchmarking a node (`scripts/bench_node.py`)
+
+How fast a machine searches visits on its CPUs, to compare nodes of a
+cluster and project its throughput against the GPU campaign machine. The
+time per visit is almost all `neodetect detect` (registration,
+preprocessing, null calibration, shift-and-stack search); this times that
+step on a fixed bundle of real W3 + W4 visits with the campaign's settings
+(`--stack-rate-max 0.25`), on the numba (CPU) backend.
+
+```
+# on the campaign machine: the bundle (test data + the campaign's fetched visits), and a tarball
+python scripts/bench_node.py bundle ~/neofind/bench_bundle --from ~/neofind/campaign_w3w4 --tar
+
+# on each node, alone on it (the code from git, the bundle from the tarball)
+python scripts/bench_node.py run BUNDLE --smoke         # one search: the setup works
+python scripts/bench_node.py run BUNDLE --quick         # all cores, two layouts
+python scripts/bench_node.py run BUNDLE --label node3   # full: scaling and five layouts
+
+# one table for all nodes; checks that every node finds the same detections
+python scripts/bench_node.py compare BUNDLE/results/*.json --campaign-rate 21.8
+```
+
+`run` warms up (numba compiles its kernels once), then times one visit at
+1, 2, 4, ... threads up to all cores (`--min-threads` skips the slow
+low counts), then keeps all cores busy as J concurrent searches of T threads
+(1 x N, 2 x N/2, ... 12 x 2) over a queue of visits and reports visits per
+hour for each; the best layout is the node's figure. Results go to
+`BUNDLE/results/<host>[_label].json` after every search. Each search works
+on hard-linked copies in `--scratch` (default `$TMPDIR`), so local disk is
+best. The machine record includes the CPUs the job may use
+(`sched_getaffinity`, as a scheduler sets it), sockets, NUMA nodes, memory
+and library versions; a node that's busy at the start is warned about.
+`--backend cupy` makes a GPU reference run on the campaign machine (only
+while the campaign is paused).
+
 ## Origin
 
 `neosim` reuses and adapts code from `~/source/Projects/MeteorSimulator`
