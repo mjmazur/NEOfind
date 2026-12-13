@@ -270,14 +270,17 @@ def test_strong_catalogued_detections_are_confirmed_without_review(tmp_path):
     camp = _campaign(tmp_path)
     d3, _ = _visit(tmp_path, [_det(25.0, 10.0, score=80.0),  # not catalogued: always reviewed
                               _det(25.1, 10.3, status="known", score=80.0, known="A1", known_id="1"),
-                              _det(25.2, 10.3, status="known", score=50.0, known="A2", known_id="2")])
+                              _det(25.2, 10.3, status="known", score=35.0, known="A2", known_id="2"),
+                              _det(25.3, 10.3, status="known", score=80.0, known="A3", known_id="3",
+                                   n_frames_used=4)])  # strong, but on too few frames
     camp.sql("INSERT INTO visits (dir, field_id, status) VALUES (?, 1, 'searching')", (str(d3),))
     camp.record(str(d3), 300.0)
     rv = R.Reviewer(camp.out)
-    assert {c["det"] for c in rv.candidates("todo")} == {0, 2}
+    assert {c["det"] for c in rv.candidates("all")} == {0, 2, 3}
     assert [(c["det"], c["note"]) for c in rv.candidates("confirmed")] == [(1, R.AUTO_CONFIRM_NOTE)]
     assert {tuple(r) for r in camp.sql("SELECT reviewer, verdict FROM reviews")} == {("", "confirmed")}
     assert [v["verdict"] for v in json.loads((d3 / "review.json").read_text())["verdicts"]] == ["confirmed"]
+    assert "score > 35, > 4 frames" in R.AUTO_CONFIRM_NOTE
     assert rv.confirm_strong_catalogued() == 0
 
 
@@ -660,7 +663,8 @@ def test_wide_share_splits_search_time_between_bands(tmp_path):
     rows, f = camp.pick()
     assert rows[0]["dir"] == "wl"
     st = C.status_summary(camp.out, db=camp.db)
-    assert "bands" not in st  # the settings aren't saved until run()
+    assert st["bands"]["target_share"] == 0.0  # no share (settings unsaved): still per band, the near one projected
+    assert "wide_projection" not in st
     camp.set_meta("settings", {"lat_max": 10.0, "wide_share": 0.25})
     b = C.status_summary(camp.out, db=camp.db)["bands"]
     assert b["wide"]["fields"] == n_wide and b["wide"]["visits_done"] == 2 and b["wide"]["share_since_mix"] == 0.268

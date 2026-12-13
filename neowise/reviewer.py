@@ -59,8 +59,9 @@ VIEWS = {
 }
 VERDICTS = ("confirmed", "likely", "rejected")
 CATALOGUED_LIKELY = "confirmed"  # what "likely" on a catalogued asteroid is recorded as
-AUTO_CONFIRM_SCORE = 50.0  # catalogued detections scoring above this are confirmed without review
-AUTO_CONFIRM_NOTE = f"auto: catalogued, score > {AUTO_CONFIRM_SCORE:g}"
+AUTO_CONFIRM_SCORE = 35.0  # catalogued detections scoring above this, found on more than
+AUTO_CONFIRM_FRAMES = 4  # this many frames, are confirmed without review (50, any frames, until 2026-12-10)
+AUTO_CONFIRM_NOTE = f"auto: catalogued, score > {AUTO_CONFIRM_SCORE:g}, > {AUTO_CONFIRM_FRAMES} frames"
 SHUFFLE = "(id * 2654435761) % 4294967296"  # a fixed random order, not grouped by visit or score
 ORDER = {"all": SHUFFLE, "results": "reviewed DESC",
          "notcat": "COALESCE(p_real, -1) DESC, score DESC",  # possible discoveries: likeliest real first (``rank``)
@@ -123,6 +124,7 @@ class Reviewer:
         self._ranked = 0.0  # when detections found since the ranking model was made were last scored
         C.fill_known_names(self.db)
         C.fill_arcs(self.db)
+        C.fill_variability(self.db)
         C.fill_known_v(self.db)
         from . import repeats
         with self.lock:
@@ -406,13 +408,13 @@ class Reviewer:
 
     def confirm_strong_catalogued(self) -> int:
         """The catalogued detections still waiting with a score above
-        ``AUTO_CONFIRM_SCORE``: confirmed (unattributed, noted
+        ``AUTO_CONFIRM_SCORE`` on more than ``AUTO_CONFIRM_FRAMES`` frames: confirmed (unattributed, noted
         ``AUTO_CONFIRM_NOTE``), and the other detections of their objects
         with them; how many."""
         with self.lock:
             ids = [r[0] for r in self.db.execute(
-                "SELECT id FROM candidates WHERE verdict IS NULL AND status='known' AND score > ? ORDER BY id",
-                (AUTO_CONFIRM_SCORE,))]
+                "SELECT id FROM candidates WHERE verdict IS NULL AND status='known' AND score > ? AND n_frames > ? "
+                "ORDER BY id", (AUTO_CONFIRM_SCORE, AUTO_CONFIRM_FRAMES))]
             for i in ids:
                 if self.db.execute("SELECT verdict FROM candidates WHERE id=?", (i,)).fetchone()[0] is None:
                     self._review(i, "", "confirmed", AUTO_CONFIRM_NOTE)  # a repeat of an earlier one: done

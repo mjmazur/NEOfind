@@ -254,6 +254,36 @@ def cmd_digest2(a):
     print(f"digest2: {len(done)} detections scored -> {Path(a.out) / digest2.RESULTS_NAME}")
 
 
+def cmd_diameters(a):
+    from . import campaign as C, diameters as DM, plots as P
+    DM.fetch_fits(a.out, refresh=a.refresh)
+    db = C.connect(a.out)
+    d = DM.data(a.out, db, P.load_visits(a.out, db), include_likely=P.CATALOGUED)
+    print(DM.text(d))
+    print(f"diameters: -> {Path(a.out) / DM.CSV_NAME}")
+    return 0
+
+
+def cmd_variable(a):
+    from . import campaign as C, plots as P, variable as V
+    db = C.connect(a.out)
+    n = C.fill_variability(db)
+    if n:
+        print(f"variable: measured {n:,} detections")
+    if a.check:
+        V.check(a.out, db, include_likely=P.CATALOGUED, refresh=a.refresh)
+    for num in a.epochs or []:
+        print(f"variable: -> {V.epochs(a.out, num, refresh=a.refresh)}")
+    v = V.data(a.out, db, include_likely=P.CATALOGUED)
+    print(V.text(v))
+    for x in v["flagged"]:
+        ck = "" if x["cat_amp"] is None else f"  WISE catalogue {x['cat_amp']:.2f}"
+        w4 = "-" if x["var_w4"] is None else f"{x['var_w4']:+.1f}"
+        print(f"  #{x['id']:<6} {x['name'][:30]:30} {V._date(x['t_ref'])}  {x['var_amp']:.2f} mag  "
+              f"{x['var_sig']:5.1f} sigma  W4 {w4} sigma{ck}")
+    return 0
+
+
 def cmd_orbit_prior(a):
     from . import orbit
     orbit.build_prior(a.out, max_new=a.max_new, log=_log)
@@ -522,6 +552,22 @@ def main(argv=None) -> int:
                                        "the W3 flux (needs digest2.model.csv in the campaign directory)")
     q.add_argument("out", help="campaign directory")
     q.set_defaults(func=cmd_digest2)
+
+    q = sub.add_parser("diameters", help="diameters and albedos of the catalogued asteroids, calibrated on NEOWISE's "
+                                         "thermal fits (OUT/diameters.csv)")
+    q.add_argument("out", help="campaign directory")
+    q.add_argument("--refresh", action="store_true", help="fetch NEOWISE's fits again (IRSA)")
+    q.set_defaults(func=cmd_diameters)
+
+    q = sub.add_parser("variable", help="detections whose brightness changes a lot within the visit (a large "
+                                        "rotational amplitude, or something else worth a look)")
+    q.add_argument("out", help="campaign directory")
+    q.add_argument("--check", action="store_true", help="compare with WISE's single-exposure catalogue on the same "
+                                                        "frames (asks IRSA; cached)")
+    q.add_argument("--refresh", action="store_true", help="with --check: ask again for those already checked")
+    q.add_argument("--epochs", nargs="+", metavar="NUMBER", help="every WISE / NEOWISE detection of these numbered "
+                                                                  "asteroids (asks JPL Horizons and IRSA; cached)")
+    q.set_defaults(func=cmd_variable)
 
     q = sub.add_parser("orbit-check", help="the campaign's orbits of catalogued asteroids against their "
                                            "catalogued orbits, and the thermal model's calibration")

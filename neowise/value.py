@@ -74,9 +74,11 @@ DESCRIPTIONS = {  # what each figure shows: the page's hint, the report's and th
              "(bars: 68% ranges).",
     "funnel": "From the frames searched to the findings: trial tracks (detections linked across frames and peaks of the "
               "shift-and-stack), tracks refined, detections; catalogued or not, reviewed, judged real; and precoveries.",
-    "yield": "(a) Cumulative detections against visits searched. (b) The detections not catalogued judged real (those not "
-             "reviewed yet counted at the fraction of the reviewed judged real) and the precoveries per field searched in "
-             "each band of ecliptic latitude, times every field of the sky in that band. Bars: Poisson 68%.",
+    "yield": "(a) Cumulative detections against visits searched. (b) Per band of ecliptic latitude, per field searched "
+             "times every field of the sky in that band: the uncatalogued asteroids (filled; within 10° the detections "
+             "judged real, those not reviewed yet counted at the fraction of the reviewed judged real; beyond 10° the "
+             "catalogued times the ratio found within 10°), every detection judged real (outline: an upper limit, as off "
+             "the ecliptic most are likely false positives) and the precoveries. Bars: Poisson 68%.",
     "review": "The blind review's answers by track score: catalogued asteroids (test cards) called real, decoys (a "
               "catalogued asteroid's track with its motion reversed) discarded, and detections not catalogued called "
               "real. Score bins with fewer than 8 cards are not drawn. Bars: 68% intervals.",
@@ -630,6 +632,7 @@ def funnel(out, db, visits: dict) -> dict:
 
 
 B_EDGES = (0, 5, 10, 20, 30, 45, 60, 90)
+REAL_SCALE_LAT = 10  # deg: beyond it, the uncatalogued judged real are scaled from the catalogued
 
 
 def yield_(out, db) -> dict:
@@ -688,14 +691,33 @@ def yield_(out, db) -> dict:
             b[k + "_projected"] = rate * nf
             b[k + "_projected_err"] = math.sqrt(max(s[k], 1)) / f * nf
         bins.append(b)
+    # Off the ecliptic the catalogued fall ~10^4-fold but the uncatalogued judged
+    # real hardly at all: there they are mostly false positives that got through.
+    # So beyond REAL_SCALE_LAT the real ones are scaled from the catalogued, at the
+    # ratio measured near the ecliptic; the raw count stays as an upper limit.
+    near = [searched[b["lo"]] for b in bins if b["fields"] and b["hi"] <= REAL_SCALE_LAT]
+    n_real, n_cat = sum(x["real"] for x in near), sum(x["cat"] for x in near)
+    ratio = n_real / n_cat if n_cat else None
+    ratio_err = math.sqrt(max(n_real, 1)) / n_cat if n_cat else None
+    for b in bins:
+        if not b["fields"]:
+            continue
+        if b["hi"] <= REAL_SCALE_LAT or ratio is None:
+            b["real_scaled_projected"], b["real_scaled_projected_err"] = b["real_projected"], b["real_projected_err"]
+        else:
+            b["real_scaled_projected"] = b["cat_projected"] * ratio
+            b["real_scaled_projected_err"] = math.hypot(b["cat_projected_err"] * ratio, b["cat_projected"] * ratio_err)
     total = lambda k: sum(b.get(k + "_projected", 0) for b in bins)  # noqa: E731
     err = lambda k: math.sqrt(sum(b.get(k + "_projected_err", 0) ** 2 for b in bins))  # noqa: E731
     unsampled = sum(b["fields_all"] for b in bins if not b["fields"])
+    keys = ("cat", "new", "real", "real_scaled", "pre")
+    inner = lambda k: sum(b.get(k + "_projected", 0) for b in bins if b["hi"] <= REAL_SCALE_LAT)  # noqa: E731
     return {"cum": cum, "visits": len(vis), "real_frac": real_frac, "bins": bins,
             "fields_searched": sum(b["fields"] for b in bins), "fields_all": sum(b["fields_all"] for b in bins),
-            "unsampled_fields": unsampled,
-            "projected": {k: round(total(k)) for k in ("cat", "new", "real", "pre")},
-            "projected_err": {k: round(err(k)) for k in ("cat", "new", "real", "pre")}}
+            "unsampled_fields": unsampled, "real_ratio": ratio, "real_ratio_err": ratio_err,
+            "scale_lat": REAL_SCALE_LAT, "real_inner": round(inner("real")),
+            "projected": {k: round(total(k)) for k in keys},
+            "projected_err": {k: round(err(k)) for k in keys}}
 
 
 def _bbin(elat) -> int:
@@ -813,8 +835,17 @@ def headlines(d: dict) -> dict:
     if y["visits"]:
         pr, pe = y["projected"], y["projected_err"]
         h["yield"] = (f"If the rest of the 2010 sky yields like the {y['fields_searched']:,} fields searched so far "
-                      f"(of {y['fields_all']:,}): about {pr['real']:,} ± {pe['real']:,} uncatalogued detections judged real "
-                      f"and {pr['pre']:,} ± {pe['pre']:,} precoveries in all.")
+                      f"(of {y['fields_all']:,}) at the same ecliptic latitude: about {pr['real_scaled']:,} ± "
+                      f"{pe['real_scaled']:,} uncatalogued asteroids in all ({y['real_inner']:,} within "
+                      f"{y['scale_lat']}° of the ecliptic, as judged real; beyond it, the catalogued count times the "
+                      f"ratio found within it, {100 * y['real_ratio']:.1f}%), and {pr['pre']:,} ± {pe['pre']:,} "
+                      f"precoveries. Counting every detection judged real beyond {y['scale_lat']}° would give "
+                      f"{pr['real']:,}, an upper limit: there the catalogued fall steeply with latitude but the "
+                      f"uncatalogued judged real hardly at all, so most of those are likely false positives."
+                      if y.get("real_ratio") else
+                      f"If the rest of the 2010 sky yields like the {y['fields_searched']:,} fields searched so far "
+                      f"(of {y['fields_all']:,}): about {pr['real']:,} ± {pe['real']:,} uncatalogued detections judged "
+                      f"real and {pr['pre']:,} ± {pe['pre']:,} precoveries in all.")
     v = d["review"]
     if v["n"]:
         t = v["total"]
@@ -1102,12 +1133,23 @@ def plot_yield(y: dict, path) -> Path:
     xs = np.arange(len(bins))
     lab = [f"{b['lo']}–{b['hi']}°" for b in bins]
     w = 0.38
-    for k, dx, col, name in (("real", -w / 2, NEW, "not catalogued, judged real"), ("pre", w / 2, AQUA, "precoveries")):
+    scale = y.get("scale_lat", 90)
+    raw = [(x, b) for x, b in zip(xs, bins) if b.get("real_projected") and b["lo"] >= scale]
+    if raw:  # every detection judged real off the ecliptic: an upper limit, behind the estimate
+        a2.bar([x - w / 2 for x, _ in raw], [b["real_projected"] for _, b in raw], w, facecolor="none",
+               edgecolor=NEW, lw=0.9, ls="--", label="judged real (upper limit)", zorder=1)
+    for k, dx, col, name in (("real_scaled", -w / 2, NEW, "not catalogued (estimate)"),
+                             ("pre", w / 2, AQUA, "precoveries")):
         sel = [(x, b) for x, b in zip(xs, bins) if b.get(k + "_projected")]
         if sel:
             a2.bar([x + dx for x, _ in sel], [b[k + "_projected"] for _, b in sel], w, color=col, label=name,
                    yerr=[min(b[k + "_projected_err"], b[k + "_projected"] * 0.999) for _, b in sel],
-                   error_kw={"lw": 0.7, "ecolor": P.MUTE})
+                   error_kw={"lw": 0.7, "ecolor": P.MUTE}, zorder=2)
+        if k == "real_scaled":  # an estimate below the axis
+            for x, b in zip(xs, bins):
+                if b.get("real_projected") and 0 < b.get("real_scaled_projected", 0) < 1:
+                    a2.text(x + dx, 1.3, "<1", ha="center", va="bottom", fontsize=6.5, color=col)
+        k = "real" if k == "real_scaled" else k  # "0" and "not sampled" go by the counts
         for x, b in zip(xs, bins):
             if b["fields"] and not b.get(k + "_projected"):
                 a2.text(x + dx, 1.3, "0", ha="center", va="bottom", fontsize=6.5, color=col)

@@ -525,6 +525,162 @@ def _comets(doc, c: dict):
                   (25, 13, 6, 6, 6, 6, 5, 25), size=7)
 
 
+def _diameters(doc, d: dict, png: Path, plt):
+    """Diameters and albedos of the catalogued asteroids, calibrated on NEOWISE; the largest new ones."""
+    from . import diameters as DM
+    if not d.get("objects"):
+        return
+    doc.new()
+    doc.text(f"Diameters and albedos ({d['objects']:,} asteroids, {d['new']:,} without a NEOWISE diameter)", size=12,
+             weight="bold")
+    doc.text(DM.text(d), gap=0.08)
+    doc.text("NEATM with emissivity 0.9 and Bond albedo 0.03; W3 on WISE's catalogue scale. NEOWISE: its thermal fits "
+             "(IRSA neowisesbpropv2), the one nearest in time, compared only within "
+             f"{DM.SAME_EPOCH:g} days of this search's detection. Each asteroid: the median over its detections, the "
+             f"error their spread plus {DM.SYS_FRAC:.0%} systematic. pV from the catalogue's H (H-G, G = 0.15), so it "
+             f"carries H's error too. The list: OUT/{DM.CSV_NAME}.", size=8.5, color=MUTE, gap=0.1)
+    try:
+        DM.plot(d, png)
+        img = plt.imread(str(png))
+        doc.image(png, max_h=min((A4[0] - 2 * MARGIN) * img.shape[0] / img.shape[1], 3.4))
+    except Exception as e:
+        doc.text(f"(the figure could not be drawn: {e})", color=MUTE)
+    try:
+        pc = png.with_name("diameters_checks.png")
+        DM.plot_checks(d, pc)
+        img = plt.imread(str(pc))
+        doc.text("Left: the ratio doesn't depend on how many of the visit's frames WISE's catalogue detected the "
+                 "asteroid on, so NEOWISE's frame selection isn't the gap. Right: most asteroids without a NEOWISE "
+                 "diameter were measured by WISE's catalogue on fewer frames than its moving-object pipeline needed "
+                 "to link them (asteroids in WISE's association list, the visit searched here).", size=8.5,
+                 color=MUTE, gap=0.06)
+        doc.image(pc, max_h=min((A4[0] - 2 * MARGIN) * img.shape[0] / img.shape[1], 3.2))
+    except Exception as e:
+        doc.text(f"(the figure could not be drawn: {e})", color=MUTE)
+    if d.get("largest_new"):
+        doc.text("The largest without a NEOWISE diameter", size=10, weight="bold", gap=0.04)
+        doc.table(("asteroid", "D (km)", "pV", "detections"),
+                  [(x["name"][:34], f"{x['D']:.1f} ± {x['D_err']:.1f}", "–" if x["pV"] is None else f"{x['pV']:.3f}",
+                    x["n"]) for x in d["largest_new"]], (40, 18, 10, 10), size=7.5)
+
+
+def _inertia(doc, d: dict, png: Path, plt):
+    """Thermal inertia, a pilot: the W3/W4 colour east against west of the Sun."""
+    from . import inertia as IN
+    if not d.get("by_size"):
+        return
+    doc.new()
+    doc.text(f"Thermal inertia: a pilot ({d['n']:,} asteroids seen east and west of the Sun)", size=12, weight="bold")
+    doc.text(IN.text(d), gap=0.08)
+    doc.text("WISE looked 90° from the Sun, so it saw the morning side of an asteroid from one side of the Sun and the "
+             "afternoon side from the other. Each asteroid's two detections, 120–240 days apart: ln(F3/F4) less "
+             "NEATM's (η = 1) at each geometry, east minus west; the noise from both detections' W3 and W4 errors "
+             "(W3: one over the track score). Spread: robust σ (1.4826 × the median absolute deviation); beyond "
+             "the noise: the two subtracted in quadrature. Diameters from the section before. Noise only: the same "
+             "pairs drawn from a normal of each pair's noise.", size=8.5, color=MUTE, gap=0.1)
+    try:
+        IN.plot(d, png)
+        img = plt.imread(str(png))
+        doc.image(png, max_h=min((A4[0] - 2 * MARGIN) * img.shape[0] / img.shape[1], 3.2))
+    except Exception as e:
+        doc.text(f"(the figure could not be drawn: {e})", color=MUTE)
+    doc.table(("diameter", "asteroids", "mean east − west", "spread", "noise", "beyond the noise"),
+              [(IN._bin(b), b["n"], f"{b['mean']:+.3f} ± {b['mean_err']:.3f}", f"{b['sd']:.3f}", f"{b['noise']:.3f}",
+                f"{b['excess']:.3f}") for b in d["by_size"]], (18, 12, 22, 12, 12, 16), size=8)
+
+
+def _variable(doc, v: dict, png: Path, plt):
+    """Detections whose brightness changes a lot within the visit, with their light curves."""
+    from . import variable as VA
+    if not v.get("measured"):
+        return
+    doc.new()
+    doc.text(f"Unusual brightness changes ({len(v['flagged'])} detections, {v['objects']} objects)", size=12,
+             weight="bold")
+    doc.text(VA.text(v), gap=0.08)
+    doc.text("The flux is measured along the track on every frame it crosses, not only those it was found on. Range: "
+             f"the second-brightest over the second-faintest frame with W3 SNR ≥ {v['min_snr']:g} (at least "
+             f"{v['min_frames']} such frames), so one frame with a star, a cosmic ray or masked pixels on the track can't "
+             "set it; the full range can, and on catalogued asteroids it disagrees with WISE's catalogue far more often. "
+             "A geometric change is negligible within a day for a main-belt asteroid (0.02 mag), so a range of a "
+             "magnitude or more is the asteroid itself: an elongated or binary body rotating slowly enough to show it "
+             "within the visit, or activity. W4 σ: how much the same two frames differ in W4, positive the same way. "
+             "WISE cat.: the same trimmed range from WISE's single-exposure catalogue on the same frames (neowise "
+             "variable --check); ✗ it doesn't back the range up (under 60% of it); none: nothing in the catalogue on "
+             "the track; – not checked or too few frames there.", size=8.5, color=MUTE, gap=0.1)
+    try:
+        VA.plot(v, png)
+        img = plt.imread(str(png))
+        h = min((A4[0] - 2 * MARGIN) * img.shape[0] / img.shape[1], 4.2)
+        doc.image(png, max_h=h)
+    except Exception as e:  # the table still goes in
+        doc.text(f"(the figure could not be drawn: {e})", color=MUTE)
+    doc.table(("asteroid", "#", "image (UTC)", "frames", "hours", "range", "σ", "W4 σ", "WISE cat.", "verdict"),
+              [(x["name"][:30], x["id"], _date(x["t_ref"]), len(x["lc"]["frames"]),
+                "–" if x["span_h"] is None else f"{x['span_h']:.1f}", f"{x['var_amp']:.2f}", f"{x['var_sig']:.0f}",
+                "–" if x["var_w4"] is None else f"{x['var_w4']:+.1f}",
+                "none" if x["cat_none"] else "–" if x["cat_amp"] is None else
+                f"{x['cat_amp']:.2f}" + ("" if x["cat_agrees"] else " ✗"), x["verdict"] or "–")
+               for x in v["flagged"]],
+              (26, 7, 12, 6, 6, 6, 5, 6, 7, 9), size=7)
+    if v.get("sheets"):
+        doc.new()
+        doc.text("Two cutout sheets: one range real, one not", size=10, weight="bold", gap=0.04)
+        doc.text("Upper row: each frame, the fitted track at the cross; lower row: the other frames' median "
+                 "subtracted; z: the signal-to-noise ratio along the track; green: the frames stacked.", size=8.5,
+                 color=MUTE, gap=0.1)
+        for x in v["sheets"]:
+            img = doc.plt.imread(str(x["path"]))
+            h = min((A4[0] - 2 * MARGIN) * img.shape[0] / img.shape[1], 3.4)
+            doc.need(h + 0.6)
+            doc.text(f"{x['name']} · #{x['id']} · {_date(x['t_ref'])} UTC · range {x['var_amp']:.2f} mag at "
+                     f"{x['var_sig']:.0f}σ", size=8, weight="bold", gap=0.02)
+            doc.text("The range is " + x["note"], size=8, color=MUTE, gap=0.04)
+            doc.image(x["path"], max_h=h)
+    if (v.get("by_size") or {}).get("bins"):
+        doc.new()
+        doc.text("Range against size", size=10, weight="bold", gap=0.04)
+        doc.text(VA.size_text(v["by_size"]), size=9, gap=0.06)
+        doc.text(f"Diameters from the section that follows. Per-frame error under {v['by_size']['max_err']:g} mag "
+                 "(the range over its significance); the noise's expected trimmed range for that many frames taken out "
+                 "in quadrature.", size=8.5, color=MUTE, gap=0.08)
+        try:
+            pz = png.with_name("variable_size.png")
+            VA.plot_size(v["by_size"], pz)
+            img = plt.imread(str(pz))
+            doc.image(pz, max_h=min((A4[0] - 2 * MARGIN) * img.shape[0] / img.shape[1], 3.0))
+        except Exception as e:
+            doc.text(f"(the figure could not be drawn: {e})", color=MUTE)
+    if v.get("epochs"):
+        doc.new()
+        doc.text("At their other WISE visits", size=10, weight="bold", gap=0.04)
+        doc.text(VA.epochs_line(v["epochs"]), size=9, gap=0.06)
+        doc.text("Each visit's light curve from WISE's single-exposure catalogue along the track seen from WISE (the "
+                 "nearest source within 2″ on each frame, SNR ≥ 5), relative to the visit's median, brighter up: W3 in "
+                 "2010, W2 (or W1) after, when only those were taken. In colour the visits with a trimmed range of "
+                 "1 mag or more; legend: date, band, range.", size=8.5, color=MUTE, gap=0.08)
+        try:
+            pe = png.with_name("variable_epochs.png")
+            VA.plot_epochs(v["epochs"], pe)
+            img = plt.imread(str(pe))
+            doc.image(pe, max_h=min((A4[0] - 2 * MARGIN) * img.shape[0] / img.shape[1], 3.0))
+        except Exception as e:
+            doc.text(f"(the figure could not be drawn: {e})", color=MUTE)
+        doc.text(VA.epochs_discussion(v["epochs"]), size=8.5, gap=0.08)
+    for num, ep in (v.get("epochs") or {}).items():
+        doc.text(f"({num}) at every WISE visit", size=10, weight="bold", gap=0.04)
+        doc.text(VA.epochs_text(num, ep) + " From WISE's single-exposure catalogue (IRSA), along the track JPL "
+                 "Horizons gives; ranges trimmed as above, magnitudes at SNR ≥ 5. Reflected light dominates W1, and "
+                 "after 2010 (NEOWISE) only W1 and W2 were taken.", size=8.5, color=MUTE, gap=0.08)
+        doc.table(("dates (UTC)", "frames", "r (AU)", "Δ (AU)", "phase", "band: median, trimmed range (full)"),
+                  [(_date(x["mjd0"]) + ("" if _date(x["mjd1"]) == _date(x["mjd0"]) else f" – {_date(x['mjd1'])[5:]}"),
+                    x["n"], f"{x['r']:.2f}", f"{x['delta']:.2f}", f"{x['phase']:.0f}°",
+                    "; ".join(f"{b} {s['median']:.2f}, " + ("–" if s["range"] is None else f"{s['range']:.2f}")
+                              + f" ({s['full']:.2f})" for b, s in x["bands"].items()))
+                   for x in ep],
+                  (18, 6, 6, 6, 6, 50), size=7)
+
+
 def _compute(doc, c: dict):
     """What the search took: running time, worker time per stage, fetching, review."""
     if not c or not c.get("visits"):
@@ -706,6 +862,9 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
                       (4, 15, 12, 8.4, 8.4, 6.6, 8.6, 15), size=7)
 
         _comets(doc, d.get("comets") or {})
+        _variable(doc, d.get("variable") or {}, Path(tmp) / "variable.png", plt)
+        _diameters(doc, d.get("diameters") or {}, Path(tmp) / "diameters.png", plt)
+        _inertia(doc, d.get("inertia") or {}, Path(tmp) / "inertia.png", plt)
         _compute(doc, d.get("compute") or {})
 
         doc.new()

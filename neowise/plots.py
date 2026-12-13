@@ -1411,7 +1411,7 @@ def compute(out, db, visits: dict) -> dict:
     for r in revs:
         by.setdefault(r[0], []).append(datetime.fromisoformat(r[1]).timestamp())
     review_s = sum(float(np.diff(ts)[np.diff(ts) < REVIEW_GAP_S].sum()) for ts in by.values() if len(ts) > 1)
-    n_auto = db.execute("SELECT COUNT(DISTINCT cid) FROM reviews WHERE reviewer = '' AND note LIKE 'auto:%'").fetchone()[0]
+    n_auto = db.execute("SELECT COUNT(DISTINCT cid) FROM reviews WHERE reviewer = '' AND (note LIKE 'auto:%' OR note LIKE 'bulk:%')").fetchone()[0]
     fetch = _fetch_log(out)
     days = None
     if when:
@@ -1469,7 +1469,7 @@ def data(out, db=None, include_likely: bool = True, cache_path=None) -> dict:
     visits = load_visits(out, db, cache_path)
     mot = dict(motion(db, visits, include_likely), which=which(include_likely))
     rows = _visit_rows(db)
-    return {"visits": len(visits), "completeness": completeness(visits), "motion": mot,
+    d = {"visits": len(visits), "completeness": completeness(visits), "motion": mot,
             "gallery": gallery(mot), "astrometry": astrometry(db, visits, include_likely),
             "scores": scores(db), "brightness": dict(brightness(db, include_likely), which=which(include_likely)),
             "vmag": dict(vmag(db, include_likely), which=which(include_likely)),
@@ -1478,7 +1478,46 @@ def data(out, db=None, include_likely: bool = True, cache_path=None) -> dict:
             "ecliptic": ecliptic(rows, visits), "solar_system": solar_system(db, visits, include_likely),
             "progress": progress(out), "discovery": discovery_lag(db, discovery_cache(out), include_likely),
             "orbits": orbits(db, visits, out, include_likely), "compute": compute(out, db, visits),
-            "neo_methods": _neo_methods(out, db, visits), **_value(out, db, visits, include_likely)}
+            "neo_methods": _neo_methods(out, db, visits), "variable": _variable(out, db, include_likely),
+            "diameters": _diameters(out, db, visits, include_likely),
+            **_value(out, db, visits, include_likely)}
+    by_id = (d["diameters"] or {}).pop("by_id", None)  # large: used here, not kept
+    r_by_id = (d["diameters"] or {}).pop("r_by_id", None)
+    d["inertia"] = _inertia(out, db, visits, include_likely, by_id)
+    if d["variable"] and by_id:
+        from . import variable
+        d["variable"]["by_size"] = variable.by_size(db, by_id, r_by_id)
+    return d
+
+
+def _inertia(out, db, visits, include_likely, sizes) -> dict:
+    """The thermal inertia pilot, east against west of the Sun (``inertia``)."""
+    from . import inertia
+    try:
+        return inertia.data(out, db, visits, include_likely, sizes)
+    except Exception as e:  # doesn't lose the plots
+        print(f"inertia: {type(e).__name__}: {e}")
+        return {}
+
+
+def _diameters(out, db, visits, include_likely) -> dict:
+    """Diameters and albedos calibrated on NEOWISE (``diameters``); writes ``OUT/diameters.csv``."""
+    from . import diameters
+    try:
+        return diameters.data(out, db, visits, include_likely)
+    except Exception as e:  # doesn't lose the plots
+        print(f"diameters: {type(e).__name__}: {e}")
+        return {}
+
+
+def _variable(out, db, include_likely) -> dict:
+    """The detections whose brightness changes a lot within the visit (``variable``)."""
+    from . import variable
+    try:
+        return variable.data(out, db, include_likely)
+    except Exception as e:  # doesn't lose the plots
+        print(f"variable: {type(e).__name__}: {e}")
+        return {}
 
 
 def _neo_methods(out, db, visits) -> dict:
@@ -2341,7 +2380,7 @@ def plot_neo_methods(c: dict, path) -> Path:
 
 PLOTS = ("completeness", "motion", "gallery", "orbits", "astrometry", "discovery",
          "scores", "brightness", "vmag", "single_frame", "galactic", "ecliptic", "solar_system", "progress",
-         "stacking", "recovery", "wise_catalog", "orbit_gain", "sizes", "funnel", "yield", "review", "neo_methods")
+         "stacking", "recovery", "wise_catalog", "orbit_gain", "sizes", "funnel", "yield", "review", "neo_methods", "variable", "variable_size", "variable_epochs", "diameters", "diameters_checks", "inertia")
 
 
 def render(name: str, d: dict, db, path) -> Path:
@@ -2353,6 +2392,24 @@ def render(name: str, d: dict, db, path) -> Path:
         return plot_astrometry(d["astrometry"], path)
     if name == "gallery":
         return plot_gallery(d["gallery"], sheets(db, [o["id"] for o in d["gallery"]]), path)
+    if name == "variable":
+        from . import variable
+        return variable.plot(d["variable"], path)
+    if name == "variable_size":
+        from . import variable
+        return variable.plot_size(d["variable"].get("by_size") or {}, path)
+    if name == "variable_epochs":
+        from . import variable
+        return variable.plot_epochs(d["variable"].get("epochs") or {}, path)
+    if name == "diameters":
+        from . import diameters
+        return diameters.plot(d["diameters"], path)
+    if name == "inertia":
+        from . import inertia
+        return inertia.plot(d.get("inertia") or {}, path)
+    if name == "diameters_checks":
+        from . import diameters
+        return diameters.plot_checks(d["diameters"], path)
     from . import value
     if name in value.NAMES:
         return value.render(name, d, path)

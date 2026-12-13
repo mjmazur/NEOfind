@@ -128,7 +128,8 @@ def connect(out) -> sqlite3.Connection:
     have = {r[1] for r in db.execute("PRAGMA table_info(candidates)")}
     for col in ("known_name TEXT", "arc_arcsec REAL", "span_hours REAL", "orb_variant TEXT", "orb_a REAL",
                 "orb_e REAL", "orb_i REAL", "orb_rh REAL", "p_neo REAL", "p_neo_flat REAL", "grp INTEGER",
-                "reviewers TEXT", "disputed INTEGER DEFAULT 0", "p_real REAL", "known_v REAL"):
+                "reviewers TEXT", "disputed INTEGER DEFAULT 0", "p_real REAL", "known_v REAL",
+                "var_amp REAL", "var_sig REAL", "var_w4 REAL"):
         if col.split()[0] not in have:
             db.execute(f"ALTER TABLE candidates ADD COLUMN {col}")
     db.execute("CREATE INDEX IF NOT EXISTS candidates_grp ON candidates (grp)")
@@ -200,6 +201,60 @@ def arc(det: dict):
     r1, d1, r2, d2 = map(math.radians, (a["ra_deg"], a["dec_deg"], b["ra_deg"], b["dec_deg"]))
     h = math.sin((d2 - d1) / 2) ** 2 + math.cos(d1) * math.cos(d2) * math.sin((r2 - r1) / 2) ** 2
     return round(math.degrees(2 * math.asin(min(1.0, math.sqrt(h)))) * 3600, 2), round((b["mjd"] - a["mjd"]) * 24, 3)
+
+
+VAR_MIN_SNR = 5.0  # frames this bright (W3 flux / error) count for the amplitude
+VAR_MIN_FRAMES = 4  # at least this many of them
+VAR_AMP = 1.0       # flagged as variable: the trimmed range at least this many magnitudes,
+VAR_SIG = 8.0       # and at least this many sigma
+
+
+def variability(det: dict) -> tuple:
+    """How much a detection's W3 flux changes from frame to frame: (the
+    trimmed range in mag -- second-brightest over second-faintest of its
+    frames with W3 SNR >= ``VAR_MIN_SNR``, so one frame with a star, cosmic
+    ray or masked pixels on the track can't make it --, that difference in
+    sigma, and the same two frames' W4 difference in sigma (the same sign in
+    W4 backs it up)); Nones with fewer than ``VAR_MIN_FRAMES`` such frames.
+    Measured on every frame the track crosses (forced photometry along the
+    track), not only those it was found on. On catalogued asteroids the
+    trimmed range agrees with WISE's own single-exposure catalogue on the
+    same frames; the full range doesn't (one bad frame sets it)."""
+    good = sorted((f for f in det.get("frames") or []
+                   if f.get("covered") and f.get("flux") is not None and (f.get("flux_err") or 0) > 0
+                   and f["flux"] / f["flux_err"] >= VAR_MIN_SNR), key=lambda f: f["flux"])
+    if len(good) < VAR_MIN_FRAMES:
+        return None, None, None
+    hi, lo = good[-2], good[1]
+    amp = 2.5 * math.log10(hi["flux"] / lo["flux"])
+    sig = (hi["flux"] - lo["flux"]) / math.hypot(hi["flux_err"], lo["flux_err"])
+    w4 = det.get("w4_phot") or {}
+    ff, fe = w4.get("frame_flux") or [], w4.get("frame_flux_err") or []
+    i, j = hi["frame"], lo["frame"]
+    w4sig = ((ff[i] - ff[j]) / math.hypot(fe[i], fe[j])
+             if max(i, j) < min(len(ff), len(fe)) and None not in (ff[i], ff[j]) and fe[i] and fe[j] else None)
+    return round(amp, 3), round(sig, 2), None if w4sig is None else round(w4sig, 2)
+
+
+def fill_variability(db) -> int:
+    """``variability`` for the detections recorded before it was kept, from
+    their visits' detections.json; how many (-1: nothing to measure)."""
+    rows = db.execute("SELECT id, visit_dir, det FROM candidates WHERE var_amp IS NULL AND var_sig IS NULL "
+                      "ORDER BY visit_dir").fetchall()
+    dets, todo = {}, []
+    for r in rows:
+        if r["visit_dir"] not in dets:
+            dets.clear()  # one visit at a time
+            try:
+                dets[r["visit_dir"]] = json.loads((Path(r["visit_dir"]) / "detections.json").read_text())["detections"]
+            except (OSError, ValueError, KeyError):
+                dets[r["visit_dir"]] = []
+        d = dets[r["visit_dir"]]
+        a, s, w = variability(d[r["det"]]) if r["det"] < len(d) else (None, None, None)
+        todo.append((-1 if a is None else a, -1 if s is None else s, w, r["id"]))
+    with db:
+        db.executemany("UPDATE candidates SET var_amp=?, var_sig=?, var_w4=? WHERE id=?", todo)
+    return len(todo)
 
 
 def fill_arcs(db) -> int:
@@ -929,19 +984,20 @@ class Campaign:
                 self.db.execute(
                     "INSERT INTO candidates (visit_dir, det, status, gate, w4_score, score, n_frames, ra, dec, "
                     "t_ref, rate, pa, mag, near, sheet, known_name, arc_arcsec, span_hours, "
-                    "orb_variant, orb_a, orb_e, orb_i, orb_rh, p_neo, p_neo_flat) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "orb_variant, orb_a, orb_e, orb_i, orb_rh, p_neo, p_neo_flat, var_amp, var_sig, var_w4) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT (visit_dir, det) DO UPDATE SET status=excluded.status, gate=excluded.gate, "
                     "w4_score=excluded.w4_score, score=excluded.score, near=excluded.near, sheet=excluded.sheet, "
                     "known_name=excluded.known_name, arc_arcsec=excluded.arc_arcsec, span_hours=excluded.span_hours, "
                     "orb_variant=COALESCE(excluded.orb_variant, orb_variant), orb_a=COALESCE(excluded.orb_a, orb_a), "
                     "orb_e=COALESCE(excluded.orb_e, orb_e), orb_i=COALESCE(excluded.orb_i, orb_i), "
                     "orb_rh=COALESCE(excluded.orb_rh, orb_rh), p_neo=COALESCE(excluded.p_neo, p_neo), "
-                    "p_neo_flat=COALESCE(excluded.p_neo_flat, p_neo_flat)",
+                    "p_neo_flat=COALESCE(excluded.p_neo_flat, p_neo_flat), var_amp=excluded.var_amp, "
+                    "var_sig=excluded.var_sig, var_w4=excluded.var_w4",
                     (d, i, x.get("status"), x.get("w4_gate"), x.get("w4_score"), x["score"], x["n_frames_used"],
                      x["ra_deg"], x["dec_deg"], x["t_ref_mjd"], x["rate_deg_day"], x["pa_deg"], x.get("mag"),
                      near, str(Path(d) / BLIND_DIR / f"det{i:03d}.png"), known_name(x) or "", *arc(x),
-                     *orbit_columns(x)))
+                     *orbit_columns(x), *(-1 if v is None and k < 2 else v for k, v in enumerate(variability(x)))))
             self.db.execute("UPDATE visits SET status='done', detected=?, known=?, n_candidates=?, "
                             "seconds=COALESCE(?, seconds), searched_at=COALESCE(searched_at, ?), error=NULL, "
                             "updated=?, redo=0 WHERE dir=?",
@@ -1168,8 +1224,10 @@ def status_summary(out, db=None, lock=None) -> dict:
         settings = json.loads((db.execute("SELECT value FROM meta WHERE key='settings'").fetchone() or ["{}"])[0])
         share = settings.get("wide_share", 0.0)
         bands = None
-        if share > 0:  # the mix: the projection is for the near band, at its share of the time
-            wide = f"COALESCE(ABS(elat), 0) > {float(settings.get('lat_max', 10.0))}"
+        wide = f"COALESCE(ABS(elat), 0) > {float(settings.get('lat_max', 10.0))}"
+        if share > 0 or q(f"SELECT COUNT(*) FROM fields WHERE {wide}"):
+            # the mix (or fields beyond the band at no share): the projection is for the near band,
+            # at its share of the time
             since = json.loads((db.execute("SELECT value FROM meta WHERE key='wide_since'").fetchone() or ["0"])[0])
             bands, secs = {}, {}
             for w, name in ((0, "near"), (1, "wide")):

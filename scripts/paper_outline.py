@@ -38,6 +38,7 @@ from neowise import plots as P  # noqa: E402
 from neowise import rank as K  # noqa: E402
 from neowise import report as RP  # noqa: E402
 from neowise import value as V  # noqa: E402
+from neowise import variable as VA  # noqa: E402
 
 TITLE = "Asteroids below the single-frame limit in the cryogenic WISE archive: a GPU shift-and-stack search of the 12 and 22 µm images"
 
@@ -424,6 +425,22 @@ def outline(n: dict, journal: str, title: str) -> str:
     cm = d.get("comets") or {}
     if cm.get("crossings"):
         w(f"- Comets: {P.comets_text(cm)} (table: comets)")
+    va = d.get("variable") or {}
+    if va.get("measured"):
+        w(f"- Unusual brightness changes: {VA.text(va)}" + (" (figure: variable) (table: variable)" if va["flagged"]
+                                                            else " (figure: variable)"))
+        if (va.get("by_size") or {}).get("bins"):
+            w(f"- Brightness range against size: {VA.size_text(va['by_size'])} (figure: variable size)")
+        if va.get("epochs"):
+            w(f"- Other WISE visits of the flagged asteroids: {VA.epochs_line(va['epochs'])} (figure: variable epochs)")
+    dm = d.get("diameters") or {}
+    if dm.get("objects"):
+        from neowise import diameters as DM
+        w(f"- Diameters and albedos: {DM.text(dm)} (figures: diameters, diameters checks)")
+    ti = d.get("inertia") or {}
+    if ti.get("by_size"):
+        from neowise import inertia as IN
+        w(f"- Thermal inertia, a pilot: {IN.text(ti)} (figure: inertia)")
     nm = d.get("neo_methods") or {}
     if nm.get("catalogued"):
         from neowise import digest2 as D2
@@ -444,6 +461,14 @@ def outline(n: dict, journal: str, title: str) -> str:
     if cm.get("missed"):
         w("- Comets: the extended-source cut that removes galaxies and blended stars also removes active comets; a "
           "search for them would stack with a wider profile and skip that cut.")
+    if va.get("flagged"):
+        w("- Large brightness changes within a visit: the geometry changes by hundredths of a magnitude in a day, so "
+          "a range of a magnitude or more is the asteroid's own: a large rotational amplitude (an elongated, "
+          "bilobed or binary body; the rotation slow enough to show within the visit), tumbling, or activity. "
+          "Amplitudes above about 1.2 mag are rare in the optical, so the largest here are worth follow-up "
+          "(rotation periods, other epochs); a diameter fitted to the mean flux of such a body is less certain "
+          "than quoted." + (" At other epochs, from WISE's own catalogue: " + VA.epochs_discussion(va["epochs"])
+                           if va.get("epochs") else ""))
     w("- Limits: one ~1-day visit per object (short arcs, orbits poorly constrained), the review's human "
       "throughput, archive availability.")
     sz = d.get("sizes") or {}
@@ -452,7 +477,8 @@ def outline(n: dict, journal: str, title: str) -> str:
           f"the same {sz['n_offset']} asteroids on the same frames [find the cause before quoting magnitudes].")
     if vh.get("yield"):
         w(f"- The whole 2010 sky: {vh['yield']} [the projection assumes the unsearched fields yield like the searched "
-          f"ones at the same ecliptic latitude] (figure: yield)")
+          f"ones at the same ecliptic latitude; off the ecliptic the uncatalogued are scaled from the catalogued, as "
+          f"the excess judged real there points to false positives: worth a closer look at those] (figure: yield)")
     w("- What the remaining campaign adds: ~"
       f"{st.get('remaining_visits', 0):,} visits ({st.get('projected_active_hours', 0):,} h at the present rate).")
     w("")
@@ -490,6 +516,7 @@ def outline(n: dict, journal: str, title: str) -> str:
       "Horizons 3σ.")
     w("- Astrometry check summary (Horizons).")
     w("- Comets on the searched frames: found, and bright but missed.")
+    w("- Detections with large brightness changes within the visit: range, significance, W4, WISE's catalogue.")
     w("")
     w("## Before submission")
     w("")
@@ -567,13 +594,49 @@ FIGURES = [  # (name, label, caption); rendered by ``plots.render`` unless noted
                                        "D2 = 65 (the MPC's) and P(NEO) = 0.1 and 0.5. Right: both scores of each "
                                        "uncatalogued detection confirmed or judged likely, over the catalogued ones; "
                                        "dashed, D2 = 65 and P(NEO) = 0.5."),
+    ("variable", "fig:variable", "Brightness change within a visit. Left: the trimmed W3 range (second-brightest "
+                                 "over second-faintest frame with SNR of at least 5) of every detection with at least "
+                                 "four such frames, log scale; dashed, the threshold for a flag. Right: the light "
+                                 "curves of the largest ranges, one per object: this search's forced W3 photometry "
+                                 "along the track (filled), W4 (squares) and WISE's single-exposure catalogue on the "
+                                 "same frames (crosses), each relative to its median; brighter up."),
+    ("variable_size", "fig:variable_size", "The trimmed W3 range of the catalogued detections against their "
+                                           "diameter, the noise's expected range removed in quadrature. Left: "
+                                           "median and middle half per bin; middle: the share changing by more "
+                                           "than 0.3 and 0.5 mag; right: the median in the inner, middle and outer "
+                                           "main belt (split at the Kirkwood gaps), so at a fixed distance from "
+                                           "the Sun."),
+    ("variable_epochs", "fig:variable_epochs", "The flagged asteroids whose large range comes back at another WISE "
+                                               "visit: each visit's light curve from WISE's single-exposure catalogue "
+                                               "along the track seen from WISE, relative to the visit's median, "
+                                               "brighter up (W3 in 2010; W2, or W1, after, when only those were "
+                                               "taken). In colour the visits with a trimmed range of 1 mag or more, "
+                                               "grey the others."),
+    ("diameters", "fig:diameters", "Diameters and albedos of the catalogued asteroids. Left: this search's diameter "
+                                   "over NEOWISE's for the same asteroid within 3 days, median per bin of NEOWISE's "
+                                   "diameter, where NEOWISE fitted the beaming parameter and where it fixed it at 1. "
+                                   "Middle and right: the diameters and visible albedos (H from the catalogue) of the "
+                                   "asteroids NEOWISE also measured and of those it has no diameter for."),
+    ("diameters_checks", "fig:diameters_checks", "Left: this search's diameter over NEOWISE's (same epoch) against "
+                                                 "the share of the visit's frames WISE's catalogue detected the "
+                                                 "asteroid on: flat, so NEOWISE's frame selection isn't the gap. "
+                                                 "Right: on how many frames of the visit WISE's catalogue measured "
+                                                 "the asteroids NEOWISE has a diameter for and those it hasn't; its "
+                                                 "moving-object pipeline needed 5 to link them."),
+    ("inertia", "fig:inertia", "Thermal inertia, a pilot: the same asteroid seen east and west of the Sun in one "
+                               "apparition, the difference in ln(F3/F4), each relative to NEATM at its geometry. "
+                               "Left: the mean by diameter (null for spins of both senses). Middle: its spread "
+                               "(robust) against the photometric noise. Right: the asteroids larger than 6 km, "
+                               "against the same pairs with photometric noise only."),
 ] + [(k, f"fig:{k}", V.DESCRIPTIONS[k]) for k in V.NAMES]  # drawn at print size already (``value``)
 FIG_ALIAS = {"gallery": "examples", "sheet": "examples", "before discovery": "discovery", "wise catalogue": "wise_catalog",
              "orbit gain": "orbit_gain", "solar system": "solar_system",
-             "single frame": "single_frame", "neo methods": "neo_methods"}
+             "single frame": "single_frame", "neo methods": "neo_methods", "variable": "variable",
+             "diameters": "diameters", "variable size": "variable_size", "variable epochs": "variable_epochs",
+             "diameters checks": "diameters_checks", "inertia": "inertia"}
 UNICODE = [("µ", r"\textmu{}"), ("σ", r"$\sigma$"), ("χ²", r"$\chi^2$"), ("°", r"$^\circ$"), ("″", r"\arcsec{}"),
            ("′", r"\arcmin{}"), ("→", r"$\rightarrow$"), ("±", r"$\pm$"), ("≥", r"$\geq$"), ("≈", r"$\approx$"), ("×", r"$\times$"),
-           ("Δ", r"$\Delta$"), ("—", "---"), ("–", "--"), ("²", r"$^2$"), ("~", r"$\sim$")]
+           ("Δ", r"$\Delta$"), ("η", r"$\eta$"), ("α", r"$\alpha$"), ("−", r"$-$"), ("—", "---"), ("–", "--"), ("²", r"$^2$"), ("~", r"$\sim$")]
 
 
 def _tex_unicode(t: str) -> str:
@@ -861,6 +924,10 @@ def _media(n: dict, media: Path, log=print) -> dict:
 
 EXAMPLE_COLS = "id, sheet, visit_dir, score, n_frames, mag, rate, ra, dec, known_name, known_v, p_real"
 SHEET_MIN_P = 0.98  # "high P(real)": the uncatalogued example
+# The "noisy" example: 1999 WM6 in a field full of stars and structure near the
+# galactic centre, where the difference images (lower row) clear what the frames
+# (upper row) bury. Its sheet already has the half-stacks; the images are gone.
+NOISY_EXAMPLE = "(45023)"
 
 
 def _with_images(rows):
@@ -884,9 +951,10 @@ def _example_sheet(n: dict):
 def _examples(n: dict) -> list:
     """[(label, row)]: confirmed detections of catalogued asteroids on at
     least 10 frames, drawn with half-stacks: the brightest; the faintest far
-    from the galactic plane (|b| > 25 deg); the faint one (score below 12)
-    in the most crowded visit (the largest share of its sky near a fixed
-    source, ``confusion_frac``)."""
+    from the galactic plane (|b| > 25 deg); a noisy one: ``NOISY_EXAMPLE``
+    if its sheet is there, else the faint one (score below 12) in the most
+    crowded visit (the largest share of its sky near a fixed source,
+    ``confusion_frac``)."""
     db = n["db"]
     rows = [dict(r) for r in db.execute(f"SELECT {EXAMPLE_COLS} FROM candidates WHERE status='known' AND "
                                         "verdict='confirmed' AND n_frames >= 10 AND known_v IS NOT NULL").fetchall()]
@@ -901,6 +969,9 @@ def _examples(n: dict) -> list:
                           ("noisy", list(_with_confusion(_with_images(r for r in rows if r["score"] < 12))),
                            lambda r: -r["confusion"])):
         pick = next(_with_images(sorted(sel, key=key)), None)
+        if lab == "noisy":  # the chosen one, where its sheet is still there
+            pick = next(_with_confusion(r for r in rows if NOISY_EXAMPLE in (r["known_name"] or "")
+                                        and r["sheet"] and Path(r["sheet"]).exists()), pick)
         if pick is not None:
             out.append((lab, pick))
     return out
@@ -929,7 +1000,7 @@ def _example_note(letter, lab, p) -> str:
     return (f"({letter}) {lab.capitalize()}: {who}, W3 {p['mag']:.2f}, track score {p['score']:.1f} on "
             f"{p['n_frames']} frames, {p['rate']:.3f} deg/day"
             + (f", in a crowded field ({100 * p['confusion']:.0f}% of its sky near a star or other fixed source, "
-               f"galactic latitude {p['b']:+.0f} deg)" if lab == "noisy" else "") + ".")
+               f"galactic latitude {int(round(p['b'])):+d} deg)" if lab == "noisy" else "") + ".")
 
 
 EXAMPLE_GAP = 0.06  # inches between the sheets
@@ -1057,6 +1128,34 @@ Comet & & image (UTC) & RA ($^\circ$) & Dec ($^\circ$) & rate ($^\circ$\,d$^{-1}
 \end{table*}
 """)
     t += _neo_tables(n)
+    va = n["data"].get("variable") or {}
+    if va.get("flagged"):
+        rows = va["flagged"][:VA.TABLE_MAX]
+        body = "\n".join(
+            f"{tex_escape(x['name'][:32])} & {_mjd_date(x['t_ref'])} & {len(x['lc']['frames'])} & "
+            f"{_num(x['span_h'], '.1f')} & {x['var_amp']:.2f} & {x['var_sig']:.0f} & {_num(x['var_w4'], '+.1f')} & "
+            + ("none" if x["cat_none"] else _num(x["cat_amp"], ".2f") + ("" if x["cat_agrees"] in (None, True) else "$^a$"))
+            + " \\\\" for x in rows)
+        more = len(va["flagged"]) - len(rows)
+        t.append(r"""\begin{table*}
+\centering
+\caption{Detections whose W3 brightness changes by at least """ + f"{va['amp']:g}" + r""" mag within the visit, at
+$\geq""" + f"{va['sig']:g}" + r"""\sigma$""" + (f" (the {len(rows)} largest of {len(va['flagged'])})" if more > 0 else "") +
+                 r""". Range: second-brightest over second-faintest frame with W3 SNR $\geq 5$, along the track;
+$\sigma$: that difference over its error; W4: the same two frames in W4, in $\sigma$ (positive: the same way);
+WISE: the same range from WISE's single-exposure catalogue on the same frames; $^a$ under 60 per cent of this search's,
+and none: nothing in the catalogue on the track (the change is this search's: a star on the track, or a track off the
+asteroid on some frames).}
+\label{tab:variable}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}llrrrrrr}
+\hline
+Asteroid & image (UTC) & frames & hours & range (mag) & $\sigma$ & W4 ($\sigma$) & WISE (mag) \\
+\hline
+""" + body + r"""
+\hline
+\end{tabular*}
+\end{table*}
+""")
     pre = [r for r in n["pre_list"] if r.get("verdict") in ("confirmed", "likely")][:15]
     if pre:
         body = "\n".join(
