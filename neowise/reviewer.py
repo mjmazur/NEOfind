@@ -33,6 +33,7 @@ and the sky map, show who found what.
 
 import csv
 import json
+import os
 import re
 import threading
 import time
@@ -59,9 +60,14 @@ VIEWS = {
 }
 VERDICTS = ("confirmed", "likely", "rejected")
 CATALOGUED_LIKELY = "confirmed"  # what "likely" on a catalogued asteroid is recorded as
+CSV_DELAY = 1.0  # s: the service rewrites confirmed.csv this long after a verdict, once for a burst
+STATE_TTL = 15.0  # s: how long the counts in the status line and on the tabs are reused
+
 AUTO_CONFIRM_SCORE = 35.0  # catalogued detections scoring above this, found on more than
 AUTO_CONFIRM_FRAMES = 4  # this many frames, are confirmed without review (50, any frames, until 2026-12-10)
 AUTO_CONFIRM_NOTE = f"auto: catalogued, score > {AUTO_CONFIRM_SCORE:g}, > {AUTO_CONFIRM_FRAMES} frames"
+AUTO_DISCARD_P = 0.5  # uncatalogued detections waiting with P(real) below this are discarded without review
+AUTO_DISCARD_NOTE = f"auto: P(real) < {AUTO_DISCARD_P:g}"  # (since 2026-12-14); undone if P(real) rises again
 SHUFFLE = "(id * 2654435761) % 4294967296"  # a fixed random order, not grouped by visit or score
 ORDER = {"all": SHUFFLE, "results": "reviewed DESC",
          "notcat": "COALESCE(p_real, -1) DESC, score DESC",  # possible discoveries: likeliest real first (``rank``)
@@ -121,6 +127,12 @@ class Reviewer:
         self._plot_lock = threading.Lock()
         self._plot_cache = {}
         self.claims = {}  # cid -> (initials, time.time()): on whose screen
+        self.csv_background = False  # True (the service): confirmed.csv rewritten in a thread, not in the request
+        self._csv_due = threading.Event()
+        self._csv_thread = None
+        self._near = None  # neartrack.NearTrack, made on first use
+        self._det_cache, self._det_lock = {}, threading.Lock()
+        self._counts = (0.0, None, None)  # (when, status summary, counts per tab): state() reuses them STATE_TTL s
         self._ranked = 0.0  # when detections found since the ranking model was made were last scored
         C.fill_known_names(self.db)
         C.fill_arcs(self.db)
@@ -181,16 +193,12 @@ class Reviewer:
         self.propagate_verdicts()  # repeats found since their object was reviewed
         self.confirm_strong_catalogued()  # catalogued and strong: no review needed
         blind = view in BLIND_VIEWS
-        if not blind and time.time() - self._ranked > RANK_EVERY:  # P(real) of detections found since
-            from . import rank
+        if time.time() - self._ranked > RANK_EVERY:  # P(real) of detections found since
             self._ranked = time.time()
-            try:
-                with self.lock:  # predicted V of the catalogued found since
-                    C.fill_known_v(self.db)
-                self.confirm_catalogued_likely()  # catalogued since they were called likely
-                rank.score_missing(self.out, self.db, self.lock)
-            except Exception as e:  # never in the way of the review
-                print(f"rank: {type(e).__name__}: {e}", flush=True)
+            if (self.out / "rank" / "model.json").exists():  # in the background: "To review" doesn't wait
+                threading.Thread(target=self._rank_new, daemon=True).start()
+            elif not blind:
+                self._rank_new()
         cols = COLUMNS + (UNBLINDED if not blind else ())
         keep = self.todo_ids() if view == "todo" else None
         q = "all" if view == "todo" else view
@@ -318,7 +326,7 @@ class Reviewer:
                 self._combine(cid)
                 n += 1
             if n:
-                self.write_final_list()
+                self.final_list_changed()
         return n
 
     def results(self, by: str = None) -> dict:
@@ -346,12 +354,16 @@ class Reviewer:
             except ValueError:
                 pass
         running = bool(live.get("pid")) and C._is_campaign(live["pid"]) and live.get("state") not in ("stopped", "done")
-        with self.lock:
-            summary = C.status_summary(self.out, db=self.db, lock=self.lock)
-            counts = {v: self.db.execute(f"SELECT COUNT(*) FROM candidates WHERE {w}").fetchone()[0]
-                      for v, w in VIEWS.items()}
-        counts["todo"] = len(self.todo_ids())
-        counts["waiting"] = self.db.execute(f"SELECT COUNT(*) FROM candidates WHERE NOT ({BLIND})").fetchone()[0]
+        t, summary, counts = self._counts
+        if time.time() - t > STATE_TTL:  # ~1 s of counting with the lock held: not for every poll of every tab
+            with self.lock:
+                summary = C.status_summary(self.out, db=self.db, lock=self.lock)
+                counts = {v: self.db.execute(f"SELECT COUNT(*) FROM candidates WHERE {w}").fetchone()[0]
+                          for v, w in VIEWS.items()}
+                counts["waiting"] = self.db.execute(f"SELECT COUNT(*) FROM candidates WHERE NOT ({BLIND})").fetchone()[0]
+            counts["todo"] = len(self.todo_ids())
+            self._counts = (time.time(), summary, counts)
+        counts = dict(counts)
         return {"running": running, "state": live.get("state") if running else "not running",
                 "reason": live.get("reason", "") if running else "", "current": live.get("current", []) if running else [],
                 "control": C.read_control(self.out), "summary": summary, "counts": counts, "out": str(self.out),
@@ -361,6 +373,41 @@ class Reviewer:
         with self.lock:
             return [r[0] for r in self.db.execute("SELECT DISTINCT reviewer FROM reviews WHERE reviewer != '' "
                                                   "ORDER BY reviewer")]
+
+    def track(self, cid: int) -> dict:
+        """The flux strip and near-track line of detection ``cid`` (a decoy
+        when negative): ``neartrack.NearTrack.info``."""
+        from . import neartrack
+        if self._near is None:
+            self._near = neartrack.NearTrack(self.out)
+        if cid < 0:
+            d, vdir, exclude = self.game.track(-cid)
+        else:
+            with self.lock:
+                r = self.db.execute("SELECT visit_dir, det FROM candidates WHERE id=?", (cid,)).fetchone()
+            if r is None:
+                raise KeyError(cid)
+            vdir = Path(r["visit_dir"])
+            d = self._detections(vdir)[r["det"]]
+            exclude = [d.get("known_id"), (d.get("near_known") or {}).get("id")]
+        try:
+            known = json.loads((vdir / "known.json").read_text())
+        except (OSError, ValueError):
+            known = {}
+        return self._near.info(d, known, exclude)
+
+    def _detections(self, vdir: Path) -> list:
+        """A visit's detections (``detections.json``), the last few kept."""
+        k = (str(vdir), (vdir / "detections.json").stat().st_mtime)
+        with self._det_lock:
+            if k in self._det_cache:
+                return self._det_cache[k]
+        dets = json.loads((vdir / "detections.json").read_text())["detections"]
+        with self._det_lock:
+            self._det_cache[k] = dets
+            while len(self._det_cache) > 8:
+                self._det_cache.pop(next(iter(self._det_cache)))
+        return dets
 
     def sheet(self, cid: int):
         with self.lock:
@@ -385,9 +432,59 @@ class Reviewer:
             for i in ids:
                 self._review(i, reviewer, verdict, note)
             self.claims.pop(cid, None)
-            self.write_final_list()
+        self.final_list_changed()
         return {"ok": True, "n": len(ids), "others": others,
                 "game": self.game.on_verdict(cid, verdict, before, ids, reviewer)}
+
+    def _rank_new(self) -> None:
+        """Every ``RANK_EVERY``: predicted V of the catalogued detections found
+        since, P(real) of all those found since, and the unlikely ones
+        discarded (``discard_unlikely``)."""
+        from . import rank
+        try:
+            with self.lock:
+                C.fill_known_v(self.db)
+            self.confirm_catalogued_likely()  # catalogued since they were called likely
+            rank.score_missing(self.out, self.db, self.lock)
+            self.discard_unlikely()
+        except Exception as e:  # never in the way of the review
+            print(f"rank: {type(e).__name__}: {e}", flush=True)
+
+    def discard_unlikely(self) -> tuple:
+        """Uncatalogued detections waiting with P(real) below
+        ``AUTO_DISCARD_P``: discarded (unattributed, noted
+        ``AUTO_DISCARD_NOTE``), an object at a time and only when every one
+        of its detections is waiting and below it. An object discarded so
+        whose P(real) has risen since (a new model, or a new detection of
+        it) goes back to the queue, unless a reviewer has judged it.
+        (discarded, restored)."""
+        with self.lock:
+            rows = [dict(r) for r in self.db.execute(
+                "SELECT id, grp, verdict, p_real, status, note, "
+                "(SELECT COUNT(*) FROM reviews r WHERE r.cid=c.id AND (r.reviewer != '' OR COALESCE(r.note, '') != ?)) "
+                "judged FROM candidates c WHERE COALESCE(status, '') != 'known'", (AUTO_DISCARD_NOTE,))]
+        objs = {}
+        for r in rows:
+            objs.setdefault(("g", r["grp"]) if r["grp"] is not None else ("i", r["id"]), []).append(r)
+        low = lambda r: r["p_real"] is not None and r["p_real"] < AUTO_DISCARD_P
+        auto = lambda r: r["verdict"] == "rejected" and r["note"] == AUTO_DISCARD_NOTE and not r["judged"]
+        discard, restore = [], []
+        for rs in objs.values():
+            if all(r["verdict"] is None and low(r) for r in rs):
+                discard += [r["id"] for r in rs]
+            elif any(auto(r) for r in rs) and all(auto(r) or r["verdict"] is None for r in rs) \
+                    and any(r["p_real"] is not None and r["p_real"] >= AUTO_DISCARD_P for r in rs):
+                restore += [r["id"] for r in rs if auto(r)]
+        with self.lock:
+            for i in discard:
+                self._review(i, "", "rejected", AUTO_DISCARD_NOTE)
+            for i in restore:
+                self._review(i, "", None)
+        if discard or restore:
+            self.final_list_changed()
+            print(f"reviewer: {len(discard)} discarded with P(real) < {AUTO_DISCARD_P:g}, {len(restore)} back "
+                  f"to the queue", flush=True)
+        return len(discard), len(restore)
 
     def confirm_catalogued_likely(self) -> int:
         """The catalogued detections called likely (catalogued since, or
@@ -403,7 +500,7 @@ class Reviewer:
             for i in ids:
                 self._combine(i)
             if ids:
-                self.write_final_list()
+                self.final_list_changed()
         return len(ids)
 
     def confirm_strong_catalogued(self) -> int:
@@ -420,7 +517,7 @@ class Reviewer:
                     self._review(i, "", "confirmed", AUTO_CONFIRM_NOTE)  # a repeat of an earlier one: done
             if ids:
                 self.propagate_verdicts()
-                self.write_final_list()
+                self.final_list_changed()
         return len(ids)
 
     def _review(self, cid: int, reviewer: str, verdict, note: str = "", at: str = None) -> None:
@@ -479,13 +576,34 @@ class Reviewer:
                                 "WHERE id=?", (verdict, note, at, names, disputed, cid))
             C.settle_fits(self.db, vdir)
 
+    def final_list_changed(self) -> None:
+        """A verdict changed: ``confirmed.csv`` again, now, or (``csv_background``)
+        by the writer thread, once for a burst of verdicts."""
+        if not self.csv_background:
+            self.write_final_list()
+            return
+        if self._csv_thread is None or not self._csv_thread.is_alive():
+            self._csv_thread = threading.Thread(target=self._csv_writer, daemon=True)
+            self._csv_thread.start()
+        self._csv_due.set()
+
+    def _csv_writer(self) -> None:
+        while True:
+            self._csv_due.wait()
+            time.sleep(CSV_DELAY)  # more verdicts in the meantime: one rewrite for all
+            self._csv_due.clear()  # cleared before writing: a verdict during the write is caught next time
+            try:
+                self.write_final_list()
+            except Exception as e:
+                print(f"reviewer: confirmed.csv not written: {type(e).__name__}: {e}", flush=True)
+
     def write_final_list(self) -> Path:
         """``confirmed.csv``: the confirmed and likely detections, with their
         catalogue match ("suspect": nothing catalogued there)."""
         rows = [c for c in self.candidates("results") if c["verdict"] in ("confirmed", "likely")]
         rows.sort(key=lambda c: (c["verdict"] != "confirmed", c["status"] == "known", c["ra"]))
         path = self.out / "confirmed.csv"
-        tmp = path.with_suffix(".csv.part")
+        tmp = path.with_suffix(f".csv.{os.getpid()}.{threading.get_ident()}.part")  # two writers never share one
         with open(tmp, "w", newline="") as fh:
             w = csv.writer(fh)
             w.writerow(["verdict", "catalogue", "near", "ra_deg", "dec_deg", "t_ref_mjd", "rate_deg_day", "pa_deg",
@@ -857,6 +975,11 @@ def make_handler(rv: Reviewer):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 return self.wfile.write(data)
+            if u.path == "/api/track":
+                try:
+                    return self._send(200, rv.track(int(q.get("id", ["0"])[0])))
+                except (KeyError, ValueError, OSError, IndexError) as e:
+                    return self._send(404, {"error": f"{type(e).__name__}: {e}"})
             if u.path.startswith("/game/sheet/"):
                 png = rv.game.sheet(int(u.path.split("/")[3].split(".")[0]))
                 return self._send(200, png, "image/png") if png else self._send(404, {"error": "no sheet"})
@@ -901,6 +1024,7 @@ def make_handler(rv: Reviewer):
 def serve(out, host="127.0.0.1", port=8765):
     rv = Reviewer(out)
     rv.write_final_list()
+    rv.csv_background = True
     srv = ThreadingHTTPServer((host, port), make_handler(rv))
     print(f"reviewing {rv.out}: open http://{host}:{port}/  (Ctrl+C to stop)", flush=True)
     try:
@@ -1048,6 +1172,14 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
 .reveal .rl{color:var(--mute);font-size:13px;margin-top:3px}.reveal .rh{font-size:11px;color:var(--mute);text-transform:uppercase;letter-spacing:.05em}
 #mpcOut{margin-top:10px;font-size:13px}#mpcOut .bad{color:var(--bad)}#mpcOut a{color:var(--accent)}
 .zoom{display:flex;gap:6px;align-items:center;color:var(--mute);font-size:12px;margin:8px 0}
+.track{margin:8px 0 4px}.track .strips{display:flex;flex-wrap:wrap;gap:10px}
+.track .strip{flex:1 1 280px;max-width:420px;min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 8px}
+.track .strip h4{margin:0 0 2px;font-size:12px;font-weight:600;color:var(--mute)}
+.track svg{width:100%;height:auto;display:block}.track svg text{fill:var(--mute);font-size:10px}
+.track svg .ax{stroke:var(--line);stroke-width:1}.track svg .med{stroke:var(--mute);stroke-width:1;stroke-dasharray:3 3}
+.track svg .eb{stroke-width:1.5}.track svg .bg{fill:var(--mute);opacity:.18}.track svg .bgl{stroke:var(--mute);stroke-width:1.5}.track .note{font-size:12px;color:var(--mute);margin-top:4px}
+.track .note b{color:var(--ink);font-weight:600}.track .near{font-size:13px;margin-top:4px}
+.track .near .warn{color:var(--warn);font-weight:600}
 </style></head><body>
 <header>
  <h1>NEOfind blind review</h1>
@@ -1261,6 +1393,8 @@ async function api(path,body){const r=await fetch(path,body?{method:"POST",heade
 function catLabel(c){return c.status==="known"?(c.known_name||"catalogued asteroid"):c.status==="near-known"?"near "+(c.near||"a catalogued asteroid"):"not catalogued"}
 function w4Label(c){return c.w4_score==null?"no W4":`W4 ${fmt(c.w4_score,1)}`}
 async function refreshState(){
+ // one at a time: polls that pile up on a busy server take the browser's few connections from the sheets and verdicts
+ if(refreshState.busy) return; refreshState.busy=true;
  try{const s=await api("/api/state"+(me?"?reviewer="+enc(me):""));
   const st=s.state, dot=$("#dot"); dot.className="dot "+st.replace(/ /g,"-");
   let txt=st==="not running"?"Campaign not running":st[0].toUpperCase()+st.slice(1)+(s.reason?` — ${s.reason}`:"");
@@ -1276,6 +1410,7 @@ async function refreshState(){
   showScore(s.game); setNames(s.reviewer_names||[]);
   document.querySelectorAll("#tabs button").forEach(x=>x.querySelector("span").textContent=s.counts[x.dataset.v]==null?"":`(${s.counts[x.dataset.v]})`);
  }catch(e){$("#stateText").textContent="Review server unreachable"}
+ finally{refreshState.busy=false}
 }
 function setNames(ns){
  const sel=$("#bySel"), cur=sel.value, want=["",...ns];
@@ -1337,7 +1472,8 @@ function renderDetail(){
  D.innerHTML=head+`
  <div class="zoom">Zoom <button class="act" data-z="-1">−</button><button class="act" data-z="1">+</button>
   <span>${sel+1} of ${items.length}</span></div>
- <div class="sheet"><img id="img" src="${c.sheet_url||`/sheet/${c.id}.png`}" alt="cutout sheet"></div>
+ <div class="sheet"><img id="img" alt="cutout sheet"></div>
+ <div class="track" id="track"><div class="note">Flux in each frame: loading…</div></div>
  <dl>
   <div><dt>Position (J2000)</dt><dd>${fmt(c.ra,5)} ${c.dec>=0?"+":""}${fmt(c.dec,5)}</dd></div>
   <div><dt>Epoch (UTC)</dt><dd>${date}</dd></div>
@@ -1362,7 +1498,7 @@ function renderDetail(){
  <div class="hint">${isBlind(view)?"Blind: whether this is a catalogued asteroid is shown once it has a verdict.":"The catalogue match is shown because this detection has a verdict."} Upper row: each frame, stars and all. Lower row: the other frames' median subtracted. Green panel: the frames stacked along the track; blue: the even and odd frames stacked apart.
   Keys: C confirm · L likely · D discard · S/→ next · ← previous · U undo · +/− zoom.</div>
  <div class="hint sheetkey"><i class="sw" style="border-color:#ffb400"></i><b>Orange border:</b> the search left this frame out. Either its flux on the track was much brighter than the other frames' (a star, cosmic ray or latent image on the track), or the position is off the image or masked (dark blue pixels). Only frames without an orange border count toward the score, the <i class="sw" style="border-color:#3cdc5a"></i>green stack and the orbit fit. Worth a second look: the object plainly visible in an orange frame (a real detection dropped, which costs the orbit a position), or most frames orange (the detection rests on very few frames).<br><i class="sw" style="border-color:#3cdc5a"></i><b>Green border:</b> the stack of the used frames, smoothed to the PSF and stretched by its own noise, so a mover too faint for any one frame shows as a blob on the crosshair. Smoothing makes noise and artefacts look like blobs too, so check the <i class="sw" style="border-color:#3ca0dc"></i><b>blue-bordered</b> half-stacks (even and odd frames apart): a real mover sits on the crosshair in both; a blob in one half only, or off the crosshair, comes from one or two frames.</div>`;
- const img=$("#img"); img.onload=()=>{img.style.width=img.naturalWidth*zoom+"px"};
+ const img=$("#img"); img.onload=()=>{img.style.width=img.naturalWidth*zoom+"px"}; showSheet(c); showTrack(c);
  $("#bOk").onclick=()=>decide("confirmed"); $("#bMid").onclick=()=>decide("likely"); $("#bBad").onclick=()=>decide("rejected");
  $("#bSkip")&&($("#bSkip").onclick=()=>move(1)); $("#bUndo")&&($("#bUndo").onclick=()=>decide(null));
  D.querySelectorAll("[data-z]").forEach(b=>b.onclick=()=>setZoom(+b.dataset.z));
@@ -1386,6 +1522,93 @@ async function claimCur(c){
  else{items.push(c); toast(`${r.by} has this one open: moved to the end of your list`)}
  if(++claimSkips>items.length){claimSkips=0; toast("Everything left is open in someone else's tab"); return}
  if(sel>=items.length) sel=0; renderList(); renderDetail()}
+// The sheets of the detections next to the one on screen, fetched while it is being judged and kept as
+// object URLs (the server sends no-store, so the browser's own cache can't be relied on).
+const sheetCache=new Map(), sheetReady=new Map(), SHEET_KEEP=16;
+const sheetUrl=c=>c.sheet_url||`/sheet/${c.id}.png`;
+function preload(url){
+ if(!sheetCache.has(url)) sheetCache.set(url, fetch(url).then(r=>r.ok?r.blob():Promise.reject(r.status))
+  .then(b=>{const u=URL.createObjectURL(b); sheetReady.set(url,u); return u})
+  .catch(()=>{sheetCache.delete(url); return url}));
+ return sheetCache.get(url)}
+function preloadAround(){
+ if(!items.length) return;
+ const near=[0,1,2,-1].map(d=>items[(sel+d+items.length)%items.length]).filter(Boolean).map(sheetUrl);
+ near.slice(1).forEach(preload);
+ if(sheetCache.size<=SHEET_KEEP) return;
+ const keep=new Set(near);
+ for(const [u,p] of [...sheetCache]){
+  if(sheetCache.size<=SHEET_KEEP) break;
+  if(keep.has(u)) continue;
+  sheetCache.delete(u); sheetReady.delete(u); p.then(x=>x.startsWith("blob:")&&URL.revokeObjectURL(x))}}
+// Each frame's W3 and W4 flux along the track, and what else lies on it (/api/track), fetched like the sheets.
+const trackCache=new Map();
+function getTrack(c){
+ if(!trackCache.has(c.id)) trackCache.set(c.id, api("/api/track?id="+c.id).catch(e=>{trackCache.delete(c.id); return {error:e.message}}));
+ if(trackCache.size>SHEET_KEEP*2) trackCache.delete(trackCache.keys().next().value);
+ return trackCache.get(c.id)}
+function showTrack(c){
+ getTrack(c).then(t=>{const el=$("#track"); if(el&&items[sel]===c) el.innerHTML=trackHtml(t)});
+ if(items.length) [1,2,-1].map(d=>items[(sel+d+items.length)%items.length]).filter(Boolean).forEach(getTrack)}
+const median=a=>{const s=[...a].sort((x,y)=>x-y), n=s.length; return n?(n%2?s[(n-1)/2]:(s[n/2-1]+s[n/2])/2):null};
+function stripSvg(fs,key,col){
+ const pts=fs.filter(f=>f[key]!=null); if(!pts.length) return "";
+ const W=300,H=110,L=40,R=8,T=14,B=20, e=f=>f[key+"e"]||0;
+ const t0=Math.min(...fs.map(f=>f.t_h)), t1=Math.max(...fs.map(f=>f.t_h)), dt=(t1-t0)||1;
+ let lo=Math.min(0,...pts.map(f=>f[key]-e(f))), hi=Math.max(...pts.map(f=>Math.max(f[key]+e(f),3*e(f)))); if(hi<=lo) hi=lo+1; hi+=0.08*(hi-lo);
+ const X=t=>L+(W-L-R)*(fs.length>1?(t-t0)/dt:0.5), Y=v=>T+(H-T-B)*(1-(v-lo)/(hi-lo));
+ const med=median(pts.filter(f=>f.used).map(f=>f[key]));
+ const tick=v=>`<line class="ax" x1="${L-3}" x2="${L}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${L-5}" y="${Y(v)+3}" text-anchor="end">${Math.round(v)}</text>`;
+ // the background: the sky and anything static there are subtracted before the flux is measured, so it lies at 0;
+ // the band above it is 3x each frame's noise, so a point above the band stands clear of the background
+ const xs=pts.map(f=>X(f.t_h)), n=xs.length, gap=n>1?(xs[n-1]-xs[0])/(n-1):20;
+ const x0=i=>i?(xs[i-1]+xs[i])/2+1:Math.max(L,xs[0]-gap/2), x1=i=>i<n-1?(xs[i]+xs[i+1])/2-1:Math.min(W-R,xs[n-1]+gap/2);
+ let g=pts.map((f,i)=>e(f)&&x1(i)>x0(i)?`<rect class="bg" x="${x0(i)}" width="${x1(i)-x0(i)}" y="${Y(3*e(f))}" height="${Y(0)-Y(3*e(f))}"><title>frame ${f.k}: the background's noise, 3σ = ${Math.round(3*e(f))}</title></rect>`:"").join("");
+ g+=`<line class="bgl" x1="${L}" x2="${W-R}" y1="${Y(0)}" y2="${Y(0)}"><title>background (sky and static sources subtracted): 0</title></line><line class="ax" x1="${L}" x2="${L}" y1="${T}" y2="${H-B}"/>`+tick(0)+tick(hi/1.08>0?Math.round(hi/1.08):hi);
+ if(med!=null) g+=`<line class="med" x1="${L}" x2="${W-R}" y1="${Y(med)}" y2="${Y(med)}"><title>median of the frames used: ${Math.round(med)}</title></line>`;
+ for(const f of pts){const x=X(f.t_h), y=Y(f[key]);
+  g+=`<g><title>frame ${f.k}${f.used?"":" (left out by the search)"}: ${key.toUpperCase()} ${Math.round(f[key])} ± ${Math.round(e(f))}${f.z!=null&&key==="w3"?" · z "+f.z.toFixed(1):""} · ${f.t_h.toFixed(2)} h</title>
+   <line class="eb" stroke="${col}" x1="${x}" x2="${x}" y1="${Y(f[key]-e(f))}" y2="${Y(f[key]+e(f))}"/>
+   <circle cx="${x}" cy="${y}" r="${f.used?4:4.5}" fill="${f.used?col:"var(--panel)"}" stroke="${col}" stroke-width="${f.used?1:2}"/>
+   <circle cx="${x}" cy="${y}" r="10" fill="transparent"/>
+   ${fs.length<=16?`<text x="${x}" y="${H-B+12}" text-anchor="middle">${f.k}</text>`:""}</g>`}
+ return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${key.toUpperCase()} flux in each frame">${g}<text x="${W-R}" y="10" text-anchor="end">by frame, in time order →</text></svg>`}
+function jumps(fs){
+ // frames well off the others: more than 4 sigma and a factor 1.5 from the median of the frames used
+ const out=[], m3=median(fs.filter(f=>f.used&&f.w3!=null).map(f=>f.w3)), m4=median(fs.filter(f=>f.used&&f.w4!=null).map(f=>f.w4));
+ const mag=(a,b)=>a>0&&b>0?-2.5*Math.log10(a/b):null, s=x=>x==null?"–":Math.abs(x).toFixed(1)+" mag "+(x<0?"brighter":"fainter");
+ for(const f of fs){
+  if(f.w3==null||!m3||!f.w3e) continue;
+  if(Math.abs(f.w3-m3)>4*f.w3e&&(f.w3>1.5*m3||f.w3<m3/1.5)){
+   const w4=f.w4!=null&&m4?(Math.abs(f.w4-m4)>3*(f.w4e||1e9)?s(mag(f.w4,m4)):"no change"):"no W4";
+   out.push(`frame ${f.k}: W3 ${s(mag(f.w3,m3))}, W4 ${w4}`)}}
+ return out}
+function trackHtml(t){
+ if(!t||t.error) return `<div class="note">Flux in each frame: not available${t&&t.error?" ("+esc(t.error)+")":""}.</div>`;
+ const fs=t.frames||[];
+ let h="";
+ if(fs.length){
+  const w4=fs.some(f=>f.w4!=null);
+  h+=`<div class="strips"><div class="strip"><h4>W3 flux in each frame</h4>${stripSvg(fs,"w3","var(--cat)")}</div>`+
+   (w4?`<div class="strip"><h4>W4 flux in each frame</h4>${stripSvg(fs,"w4","var(--aqua)")}</div>`:"")+`</div>`;
+  const j=jumps(fs);
+  h+=`<div class="note">Filled: frames the search used; hollow: left out (orange border on the sheet). Dashed: median of the frames used. Solid line at 0: the background (sky and static sources are subtracted before the flux is measured); grey band: 3σ of its noise in each frame, so a point above the band stands clear of it.`+
+   (j.length?` <b>Off the others:</b> ${j.join("; ")}. Both bands up: usually something warm on the track (another asteroid); W3 alone: a star or an artefact.`:"")+`</div>`;
+ } else h+=`<div class="note">No per-frame photometry for this detection.</div>`;
+ const cr=(t.crossing||[]).map(x=>`<span class="warn">${esc(x.name)}</span> crosses it in frame ${x.frame} (${x.sep}″${x.v!=null?", V "+x.v.toFixed(1):""})`);
+ const st=t.stars==null?[]:t.stars.map(x=>`${esc(x.name)} ${x.sep}″ off in frame ${x.frame} (W3 ${x.w3!=null?x.w3.toFixed(1):"–"}${x.w3snr!=null&&x.w3snr<5?" lim":""}, W4 ${x.w4!=null?x.w4.toFixed(1):"–"}${x.w4snr!=null&&x.w4snr<5?" lim":""})`);
+ const stTxt=t.stars==null?`AllWISE not looked up${t.stars_error?" ("+esc(t.stars_error)+"; tried again next time)":""}`:
+  (st.length?st.join("; "):`no AllWISE source detected in W3 or W4 within ${t.star_arcsec}″`);
+ h+=`<div class="near"><b>Near the track:</b> ${cr.length?cr.join("; "):`no other catalogued asteroid within ${t.cross_arcsec}″ in any frame`} · ${stTxt}.</div>`;
+ return h}
+function showSheet(c){
+ const img=$("#img"); if(!img) return;
+ const url=sheetUrl(c), ready=sheetReady.get(url);
+ if(ready) img.src=ready; else preload(url).then(u=>{if(items[sel]===c&&$("#img")===img) img.src=u});
+ preloadAround()}
+function putReveal(){
+ const D=$("#detail"), old=D.querySelector(".reveal"), h=revealHtml();
+ if(old) old.outerHTML=h; else if(h) D.insertAdjacentHTML("afterbegin",h)}
 function setZoom(d){zoom=Math.min(3,Math.max(0.5,zoom+d*0.25));const i=$("#img");i&&(i.style.width=i.naturalWidth*zoom+"px")}
 function move(d){if(!items.length)return; sel=(sel+d+items.length)%items.length; renderList(); renderDetail()}
 function copiesHtml(c){
@@ -1402,6 +1625,7 @@ async function decide(v){
  if(!me){askMe(); return}
  if(c.decoy&&!v)return;
  const note=($("#note")||{}).value||"";
+ if(isBlind(view)&&v) return decideAhead(c,v,note);
  try{const res=await api("/api/verdict",{id:c.id,verdict:v,note,reviewer:me});
   if(res.game&&res.game.stats)showScore(res.game.stats);
   reveal=res.game&&res.game.reveal||null;
@@ -1413,6 +1637,23 @@ async function decide(v){
   if(isBlind(view)&&v){items.splice(sel,1); if(sel>=items.length)sel=Math.max(0,items.length-1); renderList(); renderDetail(); refreshState()}
   else await load(true);
  }catch(e){toast("Error: "+e.message)}
+}
+async function decideAhead(c,v,note){
+ // the next card goes up now (its sheet already fetched); the verdict is saved behind it
+ const i=items.indexOf(c), was=view, seq=decideAhead.seq=(decideAhead.seq||0)+1;
+ items.splice(i,1); if(sel>=items.length) sel=Math.max(0,items.length-1);
+ reveal=null; renderList(); renderDetail();
+ try{const res=await api("/api/verdict",{id:c.id,verdict:v,note,reviewer:me});
+  if(res.game&&res.game.stats) showScore(res.game.stats);
+  if(seq===decideAhead.seq){reveal=res.game&&res.game.reveal||null; if(view===was) putReveal()}
+  const nc=(c.copies||[]).length, all=nc?` (all ${nc+1} copies)`:"";
+  const oth=(res.others||[]).map(x=>`${x.reviewer||"?"} (${VNAME[x.verdict]})`).join(", ");
+  toast((v==="confirmed"?"Confirmed — added to confirmed.csv":v==="likely"?"Likely — added to confirmed.csv":"Discarded")+all+
+   (oth?` · also judged by ${oth}`:""));
+  refreshState();
+ }catch(e){
+  if(view===was&&!items.includes(c)){items.splice(Math.min(i,items.length),0,c); renderList()}
+  toast("Not saved ("+e.message+"): put back in the list")}
 }
 document.addEventListener("keydown",e=>{
  if(e.target.id==="note"){if(e.key==="Enter")decide("confirmed");if(e.key==="Escape")e.target.blur();return}
@@ -1845,7 +2086,7 @@ $("#mpcGo").onclick=async()=>{const o=$("#mpcOut");
   if(r.skipped.length) h+=`<div class="bad">Skipped (FITS files missing): ${r.skipped.map(esc).join("<br>")}</div>`;
   o.innerHTML=h}catch(e){o.innerHTML=`<span class="bad">Export failed: ${esc(e.message)}</span>`}};
 if(me) $("#meName").textContent=me; else askMe();
-load(false); setInterval(refreshState,5000); setInterval(()=>{if(isBlind(view)&&!items.length)load(false)},30000);
+load(false); setInterval(()=>{if(!document.hidden)refreshState()},5000); setInterval(()=>{if(isBlind(view)&&!items.length)load(false)},30000);
 </script></body></html>
 """
 

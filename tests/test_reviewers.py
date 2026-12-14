@@ -132,3 +132,25 @@ def _csv(rv):
     import csv
     with open(rv.out / "confirmed.csv") as fh:
         return list(csv.DictReader(fh))
+
+
+def test_confirmed_csv_written_in_the_background(tmp_path, monkeypatch):
+    """The service: a verdict returns without rewriting confirmed.csv; the writer thread does, once for a burst."""
+    import time
+    rv, v, ids = _camp(tmp_path)
+    rv.game.set_enabled(False)
+    rv.write_final_list()
+    before = len(_csv(rv))
+    rv.csv_background = True
+    monkeypatch.setattr(R, "CSV_DELAY", 0.2)
+    writes = []
+    real = rv.write_final_list
+    monkeypatch.setattr(rv, "write_final_list", lambda: writes.append(1) or real())
+    for cid in list(ids.values())[:3]:
+        rv.verdict(cid, "confirmed", reviewer="ABC")
+    assert writes == []  # not in the request
+    for _ in range(50):
+        if writes and len(_csv(rv)) == before + 3:
+            break
+        time.sleep(0.05)
+    assert len(writes) == 1 and len(_csv(rv)) == before + 3

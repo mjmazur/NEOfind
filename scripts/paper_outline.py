@@ -185,6 +185,8 @@ def gather(out: Path, mode=P.CATALOGUED) -> dict:
     n["new_conf"] = q("SELECT COUNT(*) FROM candidates WHERE COALESCE(status,'')!='known' AND verdict='confirmed'")
     n["new_likely"] = q("SELECT COUNT(*) FROM candidates WHERE COALESCE(status,'')!='known' AND verdict='likely'")
     n["new_rej"] = q("SELECT COUNT(*) FROM candidates WHERE COALESCE(status,'')!='known' AND verdict='rejected'")
+    n["new_auto"] = q("SELECT COUNT(*) FROM candidates WHERE COALESCE(status,'')!='known' AND verdict='rejected' "
+                      "AND note LIKE 'auto: P(real)%'")
     n["new_wait"] = q("SELECT COUNT(*) FROM candidates WHERE COALESCE(status,'')!='known' AND verdict IS NULL")
     new = [o for o in d["motion"]["objects"] if o["catalogue"] == "not catalogued"]
     n["new_objects"] = len(new)
@@ -383,8 +385,9 @@ def outline(n: dict, journal: str, title: str) -> str:
       f"{rv.get('rejected', 0):,} discarded), {rv.get('to review', 0):,} waiting.")
     w(f"  - Catalogued: {n['known_conf']:,} kept, {n['known_rej']:,} discarded, {n['known_wait']:,} not reviewed"
       + (" (in the figures too: the catalogue match says they're real)." if n["mode"] == P.CATALOGUED else "."))
-    w(f"  - Not catalogued: {n['new_conf']} confirmed, {n['new_likely']} likely, {n['new_rej']} discarded, "
-      f"{n['new_wait']} waiting.")
+    w(f"  - Not catalogued: {n['new_conf']} confirmed, {n['new_likely']} likely, {n['new_rej']} discarded"
+      + (f" ({n['new_auto']} of them without review, for P(real) < 0.5)" if n["new_auto"] else "")
+      + f", {n['new_wait']} waiting.")
     if n["game"]:
         (kr, ko), (dr, do) = n["game"]["known"], n["game"]["decoy"]
         w(f"- Reviewer accuracy (blind tests): catalogued asteroids kept {kr:,}/{ko:,} ({_pct(kr, ko)}); decoys "

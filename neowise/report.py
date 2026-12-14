@@ -743,10 +743,14 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
         cover = (f" ({b['near']['visits_done']} within {lat_max:g}° of the ecliptic, "
                  f"{b['wide']['visits_done']} beyond it)") if b else ""
         n_cand = sum(st["candidates"].values())
+        n_auto = db.execute("SELECT COUNT(*) FROM candidates WHERE verdict='rejected' "
+                            "AND note LIKE 'auto: P(real)%'").fetchone()[0]
         doc.text(f"{visits:,} WISE visits searched{cover}, on {sum(st['fields'].values()) - st['fields'].get('pending', 0):,} "
                  f"fields, in {hours:,.0f} hours of searching. {n_cand:,} detections passed the W3+W4 search; "
                  f"{rv.get('confirmed', 0):,} are confirmed, {rv.get('likely', 0):,} likely and {rv.get('rejected', 0):,} "
-                 f"discarded in the blind review, and {rv.get('to review', 0):,} are still to review.")
+                 f"discarded in the blind review, and {rv.get('to review', 0):,} are still to review."
+                 + (f" {n_auto:,} of the discarded were not reviewed: uncatalogued, with P(real) below 0.5."
+                    if n_auto else ""))
         if st.get("projected_active_hours"):
             doc.text(f"About {st['remaining_visits']:,} visits are left near the ecliptic, roughly "
                      f"{st['projected_active_hours']:,} more hours of searching at the present rate"

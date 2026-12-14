@@ -705,6 +705,34 @@ sweep.py, tests/
   ground-preset PSF matching between frames; trailed templates for fast
   movers in long exposures.
 
+## Notable cases
+
+- **An apparent brightening that was another asteroid: 2010 NW96 (834250).**
+  Detection 57990 (visit `r017.951+06.963_s0.6_w3/20100711`, confirmed,
+  score 11.3 on 3 of 4 frames). Frame 13 (MJD 55389.6532) is ~1.9 mag
+  brighter in W3 (flux 3810 ± 120 against 613–1006 in frames 9, 11, 15,
+  ~3.2 h apart) and ~1.7 mag in W4 (400 ± 47 against 80–99), then fades
+  again: a jump far beyond any rotational lightcurve.
+  - Not an artefact: both bands jump together (separate detectors), and the
+    overlapping exposure at the same instant (06352a126) sees it too.
+  - Not a star: AllWISE has nothing bright within 15", and the WISE
+    single-exposure source table has a source there only at that instant
+    (06352a127-000223: W2 13.88, W3 8.11, W4 6.10; W2−W3 = 5.8, W3−W4 =
+    2.0, thermal colours; `sso_flg` = 1).
+  - The explanation: **(98058) 2000 RH46** (inner main belt, 1.45 AU, V 19.6,
+    two magnitudes brighter than NW96's V 21.6) passed 1.2" from NW96 at
+    frame 13; its predicted position is 0.2" from the WISE source. The
+    tracks are ~1' apart at frames 11 and 15 and ~2' at frame 9. The
+    campaign detected 98058 separately (detection 57979, score 51.8,
+    confirmed).
+  - The search had already left frame 13 out (per-frame clipping), so NW96's
+    score, flux and astrometry use frames 9, 11, 15; their remaining 0.5 mag
+    spread is 2.3σ at SNR ~5, so no variability claim.
+  - Lesson: before calling a single-frame brightening real, check the
+    catalogued asteroids near the track in that frame (the visit's
+    `known.json` has per-frame positions) and the source's colours.
+    Variability does not check this yet.
+
 ## Milestones
 
 1. **Simulator.** WISE (default) and ground presets, WISE-style FITS output

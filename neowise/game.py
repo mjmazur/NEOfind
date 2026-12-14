@@ -158,12 +158,40 @@ class Game:
             sheet = self.dir / "decoys" / f"d{did:05d}.png"
             write_sheet(seq.frames, dict(doc, detections=dets), src["det"], sheet, blind=True)
             row = dict(src, id=-did, pa=d["pa_deg"], n_frames=d["n_frames_used"], verdict=None, note=None, reviewed=None, grp=None,
-                       copies=[], decoy=True, sheet_url=f"/game/sheet/{did}.png")
+                       copies=[], decoy=True, sheet_url=f"/game/sheet/{did}.png",
+                       in_frame=[bool(f.get("in_frame")) for f in d["frames"]])
             with self.glock, self.gdb:
                 self.gdb.execute("UPDATE decoys SET row=?, sheet=? WHERE id=?", (json.dumps(row), str(sheet), did))
             self.log(f"game: decoy {did} from candidate {src['id']}")
             return True
         return False
+
+    def track(self, did: int):
+        """(detection, visit dir, ids to leave out) for decoy ``did``: the
+        source's track mirrored, with the frames its sheet shows (for the
+        flux strip and the near-track line on the review page). The source
+        asteroid is left out of what crosses it (it passes the middle)."""
+        with self.glock:
+            r = self.gdb.execute("SELECT src, row FROM decoys WHERE id=?", (did,)).fetchone()
+        if r is None or not r["row"]:
+            raise KeyError(-did)
+        row = json.loads(r["row"])
+        vdir = Path(row["visit_dir"])
+        doc = json.loads((vdir / "detections.json").read_text())
+        src = doc["detections"][row["det"]]
+        d = mirror(src)
+        flags = row.get("in_frame")
+        if flags is None:  # made before the flags were kept: as on its sheet
+            from neodetect.cli import _review_frames
+            on_images(d, _review_frames(doc, vdir).frames)
+            row["in_frame"] = [bool(f.get("in_frame")) for f in d["frames"]]
+            with self.glock, self.gdb:
+                self.gdb.execute("UPDATE decoys SET row=? WHERE id=?", (json.dumps(row), did))
+        else:
+            for f, on in zip(d["frames"], flags):
+                if not on:
+                    f["in_frame"] = f["covered"] = f["used"] = False
+        return d, vdir, [src.get("known_id"), (src.get("near_known") or {}).get("id")]
 
     def sheet(self, did: int):
         with self.glock:
@@ -289,9 +317,13 @@ class Game:
         """Of the catalogued asteroids confirmed or called likely (each once):
         how many WISE itself discovered in 2010-11, of those with a credited discovery."""
         from . import plots
-        cache = self._discoveries()
-        with self.clock:
-            return plots.wise_share(self.cdb, cache)
+        t, share = getattr(self, "_wise", (0.0, None))
+        if share is None or time.time() - t > DISC_TTL:  # ~1 s over tens of thousands: not on every poll
+            cache = self._discoveries()
+            with self.clock:
+                share = plots.wise_share(self.cdb, cache)
+            self._wise = (time.time(), share)
+        return share
 
     # ---- the score
     def stats(self, reviewer: str = None) -> dict:

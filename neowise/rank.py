@@ -128,12 +128,18 @@ def _with_image(f: Optional[dict], img: Optional[dict]) -> Optional[dict]:
 
 # ------------------------------------------------------------- the examples
 
+AUTO_DISCARD = "auto: P(real)"  # the note of a detection discarded for its P(real) alone (``reviewer.discard_unlikely``)
+
+
 def _docs(db, where: str = "1", args=()) -> Dict[str, list]:
     """visit_dir -> [(candidate row)] for the candidates matching ``where``."""
     out = {}
-    for r in db.execute(f"SELECT id, visit_dir, det, status, verdict, score, n_frames FROM candidates WHERE {where}",
-                        args):
-        out.setdefault(r["visit_dir"], []).append(dict(r))
+    for r in db.execute(f"SELECT id, visit_dir, det, status, verdict, score, n_frames, note FROM candidates "
+                        f"WHERE {where}", args):
+        r = dict(r)
+        if (r.pop("note") or "").startswith(AUTO_DISCARD):  # the model's own verdict: not a label to learn from
+            r["verdict"] = None
+        out.setdefault(r["visit_dir"], []).append(r)
     return out
 
 
