@@ -1555,15 +1555,15 @@ function stripSvg(fs,key,col){
  const pts=fs.filter(f=>f[key]!=null); if(!pts.length) return "";
  const W=300,H=110,L=40,R=8,T=14,B=20, e=f=>f[key+"e"]||0;
  const t0=Math.min(...fs.map(f=>f.t_h)), t1=Math.max(...fs.map(f=>f.t_h)), dt=(t1-t0)||1;
- let lo=Math.min(0,...pts.map(f=>f[key]-e(f))), hi=Math.max(...pts.map(f=>Math.max(f[key]+e(f),3*e(f)))); if(hi<=lo) hi=lo+1; hi+=0.08*(hi-lo);
+ let lo=Math.min(0,...pts.map(f=>f[key]-e(f))), hi=Math.max(...pts.map(f=>f[key]+e(f))); if(hi<=lo) hi=lo+1; hi+=0.08*(hi-lo);
  const X=t=>L+(W-L-R)*(fs.length>1?(t-t0)/dt:0.5), Y=v=>T+(H-T-B)*(1-(v-lo)/(hi-lo));
  const med=median(pts.filter(f=>f.used).map(f=>f[key]));
  const tick=v=>`<line class="ax" x1="${L-3}" x2="${L}" y1="${Y(v)}" y2="${Y(v)}"/><text x="${L-5}" y="${Y(v)+3}" text-anchor="end">${Math.round(v)}</text>`;
  // the background: the sky and anything static there are subtracted before the flux is measured, so it lies at 0;
- // the band above it is 3x each frame's noise, so a point above the band stands clear of the background
+ // the band above it is each frame's noise (1 sigma): a point above it sits above the background
  const xs=pts.map(f=>X(f.t_h)), n=xs.length, gap=n>1?(xs[n-1]-xs[0])/(n-1):20;
  const x0=i=>i?(xs[i-1]+xs[i])/2+1:Math.max(L,xs[0]-gap/2), x1=i=>i<n-1?(xs[i]+xs[i+1])/2-1:Math.min(W-R,xs[n-1]+gap/2);
- let g=pts.map((f,i)=>e(f)&&x1(i)>x0(i)?`<rect class="bg" x="${x0(i)}" width="${x1(i)-x0(i)}" y="${Y(3*e(f))}" height="${Y(0)-Y(3*e(f))}"><title>frame ${f.k}: the background's noise, 3σ = ${Math.round(3*e(f))}</title></rect>`:"").join("");
+ let g=pts.map((f,i)=>e(f)&&x1(i)>x0(i)?`<rect class="bg" x="${x0(i)}" width="${x1(i)-x0(i)}" y="${Y(e(f))}" height="${Y(0)-Y(e(f))}"><title>frame ${f.k}: the background's noise, 1σ = ${Math.round(e(f))}</title></rect>`:"").join("");
  g+=`<line class="bgl" x1="${L}" x2="${W-R}" y1="${Y(0)}" y2="${Y(0)}"><title>background (sky and static sources subtracted): 0</title></line><line class="ax" x1="${L}" x2="${L}" y1="${T}" y2="${H-B}"/>`+tick(0)+tick(hi/1.08>0?Math.round(hi/1.08):hi);
  if(med!=null) g+=`<line class="med" x1="${L}" x2="${W-R}" y1="${Y(med)}" y2="${Y(med)}"><title>median of the frames used: ${Math.round(med)}</title></line>`;
  for(const f of pts){const x=X(f.t_h), y=Y(f[key]);
@@ -1590,9 +1590,9 @@ function trackHtml(t){
  if(fs.length){
   const w4=fs.some(f=>f.w4!=null);
   h+=`<div class="strips"><div class="strip"><h4>W3 flux in each frame</h4>${stripSvg(fs,"w3","var(--cat)")}</div>`+
-   (w4?`<div class="strip"><h4>W4 flux in each frame</h4>${stripSvg(fs,"w4","var(--aqua)")}</div>`:"")+`</div>`;
+   (w4?`<div class="strip"><h4>W4 flux in each frame${t.w4_snr!=null?` · stacked SNR ${t.w4_snr.toFixed(1)}`:""}</h4>${stripSvg(fs,"w4","var(--aqua)")}</div>`:"")+`</div>`;
   const j=jumps(fs);
-  h+=`<div class="note">Filled: frames the search used; hollow: left out (orange border on the sheet). Dashed: median of the frames used. Solid line at 0: the background (sky and static sources are subtracted before the flux is measured); grey band: 3σ of its noise in each frame, so a point above the band stands clear of it.`+
+  h+=`<div class="note">Filled: frames the search used; hollow: left out (orange border on the sheet). Dashed: median of the frames used. Solid line at 0: the background (sky and static sources are subtracted before the flux is measured); grey band: its noise (1σ) in each frame. A W4 frame is seldom 3σ on its own: W4 is detected by adding the frames (stacked SNR in its heading).`+
    (j.length?` <b>Off the others:</b> ${j.join("; ")}. Both bands up: usually something warm on the track (another asteroid); W3 alone: a star or an artefact.`:"")+`</div>`;
  } else h+=`<div class="note">No per-frame photometry for this detection.</div>`;
  const cr=(t.crossing||[]).map(x=>`<span class="warn">${esc(x.name)}</span> crosses it in frame ${x.frame} (${x.sep}″${x.v!=null?", V "+x.v.toFixed(1):""})`);

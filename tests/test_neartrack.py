@@ -18,7 +18,7 @@ def _track(n=4, ra0=30.0, dec0=10.0, step=0.01):
     fr.append({"frame": n, "mjd": T0 + 0.13 * n, "ra_deg": float("nan"), "dec_deg": float("nan"), "in_frame": False,
                "covered": False, "used": False, "z": None, "flux": None, "flux_err": None})
     return {"frames": fr, "known_id": "1079",
-            "w4_phot": {"frame_flux": [90.0, 80.0, 400.0, 85.0, None], "frame_flux_err": [48.0] * 4 + [None]}}
+            "w4_phot": {"flux": 120.0, "flux_err": 20.0, "frame_flux": [90.0, 80.0, 400.0, 85.0, None], "frame_flux_err": [48.0] * 4 + [None]}}
 
 
 def _ast(id_, name, pos, v=19.6):
@@ -70,6 +70,7 @@ def test_the_lookup_is_cached_and_a_failure_is_not(tmp_path):
 
     nt = N.NearTrack(tmp_path, query)
     assert nt.info(_track(), {})["stars"] is None and nt.info(_track(), {})["stars"] == []
+    assert nt.info(_track(), {})["w4_snr"] == 6.0
     assert N.NearTrack(tmp_path, query).info(_track(), {})["stars"] == [] and len(calls) == 2
     assert json.loads((tmp_path / N.CACHE).read_text())
 

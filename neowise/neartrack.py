@@ -178,5 +178,7 @@ class NearTrack:
 
     def info(self, d: dict, known: dict, exclude=()) -> dict:
         s, err = self.stars(d)
-        return {"frames": frames(d), "crossing": crossings(d, known, exclude), "stars": s, "stars_error": err,
+        w4 = d.get("w4_phot") or {}
+        snr = w4["flux"] / w4["flux_err"] if _ok(w4.get("flux")) and w4.get("flux_err") else None
+        return {"frames": frames(d), "w4_snr": None if snr is None else round(snr, 1), "crossing": crossings(d, known, exclude), "stars": s, "stars_error": err,
                 "cross_arcsec": CROSS_ARCSEC, "star_arcsec": STAR_ARCSEC}
