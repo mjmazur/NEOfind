@@ -40,6 +40,8 @@ from neowise import report as RP  # noqa: E402
 from neowise import value as V  # noqa: E402
 from neowise import variable as VA  # noqa: E402
 
+# The authors, in order; the first is the corresponding author (more to be added).
+AUTHORS = [{"name": "M. J. Mazur", "email": "mmazur5@uwo.ca", "affil": "Department of Physics and Astronomy, University of Western Ontario, 1151 Richmond St., London, Ontario, N6A 3K7, Canada"}]
 TITLE = "Asteroids below the single-frame limit in the cryogenic WISE archive: a GPU shift-and-stack search of the 12 and 22 µm images"
 
 JOURNALS = {
@@ -247,7 +249,13 @@ def outline(n: dict, journal: str, title: str) -> str:
     w("")
     w("## Authors and affiliations")
     w("")
-    w("- [Authors; affiliations]")
+    affs = list(dict.fromkeys(a["affil"] for a in AUTHORS))
+    for a in AUTHORS:
+        w(f"- {a['name']} ({affs.index(a['affil']) + 1})"
+          + (f", {a['email']} (corresponding author)" if a is AUTHORS[0] and a.get("email") else ""))
+    for k, f in enumerate(affs, 1):
+        w(f"- {k}: {f}")
+    w("- [Further authors to be added]")
     w("")
     w("## Abstract (draft, ~200 words)")
     w("")
@@ -789,6 +797,8 @@ class print_size:
         def new_save(fig, *a, **k):
             if not self.native:
                 notes.extend(tidy_for_print(fig))
+            from neowise.plots import sentence_case
+            sentence_case(fig)  # the journals' style: "Track score", not "track score"
             k.setdefault("bbox_inches", "tight")
             k.setdefault("pad_inches", 0.03)
             k["dpi"] = PRINT_DPI
@@ -800,6 +810,41 @@ class print_size:
         import matplotlib.figure as mf
         mf.Figure.__init__, mf.Figure.savefig = self.init, self.save
         return False
+
+
+def _tex_name(n: str) -> str:
+    """"M. J. Mazur" with ties, so that the initials stay with the surname."""
+    return tex_escape(n).replace(". ", ".~")
+
+
+def _short_authors() -> str:
+    """The running head: the first author, "et al." when there are more than two."""
+    names = [_tex_name(a["name"]) for a in AUTHORS]
+    return names[0] if len(names) == 1 else " \\& ".join(names) if len(names) == 2 else names[0] + " et al."
+
+
+def _author_tex(journal: str) -> str:
+    """The author block in the journal's own form (``AUTHORS``)."""
+    affs = list(dict.fromkeys(a["affil"] for a in AUTHORS))
+    first = AUTHORS[0]
+    if journal == "mnras":
+        names = []
+        for i, a in enumerate(AUTHORS):
+            names.append(_tex_name(a["name"]) + f"$^{{{affs.index(a['affil']) + 1}}}$"
+                         + (r"\thanks{E-mail: " + a["email"] + "}" if i == 0 and a.get("email") else ""))
+        return (r"\author[" + _short_authors() + "]{" + ", ".join(names) + r"\\"
+                + r"\\".join(f"$^{{{k}}}${tex_escape(f)}" for k, f in enumerate(affs, 1)) + "}")
+    if journal == "aastex":
+        out = [r"\correspondingauthor{" + _tex_name(first["name"]) + "}"] if first.get("email") else []
+        for a in AUTHORS:
+            out.append(r"\author{" + _tex_name(a["name"]) + "}")
+            out.append(r"\affiliation{" + tex_escape(a["affil"]) + "}")
+            if a.get("email"):
+                out.append(r"\email{" + a["email"] + "}")
+        return "\n".join(out)
+    return (r"\author{" + r" \and ".join(_tex_name(a["name"]) for a in AUTHORS) + r"\\ \relax "
+            + "; ".join(tex_escape(f) for f in affs)
+            + (r"\\ \relax E-mail: " + first["email"] if first.get("email") else "") + "}")
 
 
 def tidy_for_print(fig) -> list:
@@ -1316,7 +1361,7 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
 \usepackage{tikz}
 \usetikzlibrary{positioning}
 """
-        author = r"\author[Authors]{[Authors]$^{1}$\thanks{E-mail: [address]}\\$^{1}$[Affiliation]}"
+        author = _author_tex("mnras")
     elif journal == "aastex":
         head = r"""\documentclass[twocolumn]{aastex631}
 \usepackage{textcomp}
@@ -1324,7 +1369,7 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
 \usepackage{tikz}
 \usetikzlibrary{positioning}
 """
-        author = r"\author{[Authors]}" + "\n" + r"\affiliation{[Affiliation]}" + "\n" + r"\email{[address]}"
+        author = _author_tex("aastex")
     else:
         head = r"""\documentclass[11pt,a4paper]{article}
 \usepackage[T1]{fontenc}
@@ -1338,7 +1383,7 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
 \usetikzlibrary{positioning}
 \usepackage{hyperref}
 """
-        author = r"\author{[Authors]\\ \relax [Affiliations]}"
+        author = _author_tex("article")
     head += r"""\providecommand{\arcsec}{\ensuremath{''}}
 \providecommand{\arcmin}{\ensuremath{'}}
 \graphicspath{{media/}}
@@ -1349,7 +1394,7 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
     title_tex = [(r"\title[" + short + "]{" if journal == "mnras" else r"\title{") +
                  _tex_unicode(tex_escape(title)) + "}", author]
     if journal == "aastex":  # AASTeX: the title and authors after \begin{document}
-        L += [r"\shorttitle{" + short + "}", r"\shortauthors{[Authors]}", r"\begin{document}"] + title_tex
+        L += [r"\shorttitle{" + short + "}", r"\shortauthors{" + _short_authors() + "}", r"\begin{document}"] + title_tex
     else:
         L += title_tex
     if journal == "mnras":

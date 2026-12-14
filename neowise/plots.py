@@ -56,6 +56,78 @@ import numpy as np
 
 from . import campaign as C
 
+
+# ------------------------------------------------------------ sentence case
+
+LOWER_OK = {"km", "mag", "deg", "arcsec", "au", "mjd", "ra", "dec", "vs", "e.g.", "i.e."}  # kept as they are
+
+
+def sentence_case_text(t: str) -> str:
+    """``t`` in sentence case, as the journals ask of axis labels, legends
+    and titles: the first letter capitalised, except where the text starts
+    with a symbol (x, z, Δ, dλ, |...|, %, a digit), mathtext or a unit; and
+    "Galactic" (our Galaxy) capitalised anywhere."""
+    if not t:
+        return t
+    t = re.sub(r"\bgalactic\b", "Galactic", t)
+    m = re.match(r"(\s*)([^\W\d_]+)", t)
+    if not m or "$" in t[:m.end()]:
+        return t
+    w = m.group(2)
+    if (len(w) < 2 or not w.isascii() or not w.islower() or w in LOWER_OK
+            or (m.end() < len(t) and t[m.end()] in "_^/'")):
+        return t
+    return t[:m.start(2)] + w[0].upper() + t[m.start(2) + 1:]
+
+
+def sentence_case(fig) -> int:
+    """Every axis label, title, legend entry and title, category tick label
+    and text in ``fig`` in sentence case (``sentence_case_text``); how many
+    were changed."""
+    import matplotlib.ticker as mt
+    n = 0
+
+    def fix(txt):
+        nonlocal n
+        if txt is None:
+            return
+        old = txt.get_text()
+        new = sentence_case_text(old)
+        if new != old:
+            txt.set_text(new)
+            n += 1
+
+    for t in fig.texts:
+        fix(t)
+    if getattr(fig, "_suptitle", None) is not None:
+        fix(fig._suptitle)
+    for ax in fig.axes:
+        fix(ax.xaxis.label), fix(ax.yaxis.label)
+        for t in (ax.title, ax._left_title, ax._right_title):
+            fix(t)
+        for t in ax.texts:
+            fix(t)
+        leg = ax.get_legend()
+        if leg is not None:
+            for t in leg.get_texts():
+                fix(t)
+            fix(leg.get_title())
+        for axis in (ax.xaxis, ax.yaxis):  # category labels (fixed), not numbers
+            f = axis.get_major_formatter()
+            if isinstance(f, mt.FixedFormatter):
+                new = [sentence_case_text(str(x)) for x in f.seq]
+                n += sum(a != b for a, b in zip(new, f.seq))
+                f.seq = new
+            elif isinstance(f, mt.FuncFormatter) and not getattr(f.func, "_sentence", False):  # labels given as a list
+                g = lambda x, pos=None, h=f.func: sentence_case_text(h(x, pos))
+                g._sentence = True
+                f.func = g
+    for leg in fig.legends:
+        for t in leg.get_texts():
+            fix(t)
+        fix(leg.get_title())
+    return n
+
 CACHE_NAME = "plots_cache.json"
 CACHE_VERSION = 10
 MIN_FRAMES = 3  # the detector's fewest frames for a track
@@ -1986,7 +2058,7 @@ def plot_single_frame(sf: dict, path) -> Path:
             ax2.set_ylim(0, 100)
             ax2.legend(fontsize=8, frameon=False, loc="upper left")
         ax2.set_xlabel("predicted V magnitude (fainter →)", fontsize=9)
-        ax2.set_ylabel("% found only by stacking", fontsize=9)
+        ax2.set_ylabel("found only by stacking (%)", fontsize=9)
         ax2.set_title("Share found only by stacking, per 0.5 mag of V", fontsize=10, color=INK, loc="left")
     _style(ax)
     _style(ax2)

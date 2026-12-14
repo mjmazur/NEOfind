@@ -733,6 +733,29 @@ sweep.py, tests/
     `known.json` has per-frame positions) and the source's colours.
     Variability does not check this yet.
 
+- **A W3-only brightening that was neither another asteroid nor a star:
+  2000 WF179 (173545).** Detection 53327 (visit
+  `r040.969+08.318_s0.6_w3/20100801`, confirmed, score 14.4 on 6 of 7
+  frames, V 20.1). Frame 9 (MJD 55410.5568) is ~0.9 mag brighter in W3
+  (flux 2795 ± 166 against 1000–1442 in frames 4–13), but W4 is unchanged
+  (133 ± 54 against 130–184; stacked W4 SNR 5.5).
+  - Not another asteroid: no catalogued asteroid within 60" of the track at
+    that time. Not a star: no AllWISE source there, and the other frames
+    show nothing at that spot.
+  - WISE's single-exposure table has a source there in that frame only
+    (06984a139-000611: W3 8.46, poor PSF fit, reduced χ² 3.6, `moon_masked`
+    1111; the frame is 14.75° from the Moon). No catalogued artefact
+    (`art-w3` diffraction, halo or optical ghost tables) at the spot.
+  - The excess in the frame-9 pixels is PSF-like, so not a cosmic ray.
+  - The likeliest cause is instrumental, W3 only: scattered moonlight, or a
+    latent image. Frame 134 (~55 s earlier) had bright, spike-flagged
+    sources on the same detector pixel (310, 443). This is not proven.
+  - The search had already left frame 9 out (per-frame clipping).
+  - Lesson: a jump in W3 alone, with W4 flat, points to the instrument
+    (moonlight, latents) rather than to the asteroid or a warm neighbour;
+    compare with NW96, where both bands jumped. The review page's flux
+    strip and "Near the track" line now show this at a glance.
+
 ## Milestones
 
 1. **Simulator.** WISE (default) and ground presets, WISE-style FITS output
