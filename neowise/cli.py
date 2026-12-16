@@ -296,6 +296,18 @@ def cmd_orbit_check(a):
     return 0
 
 
+def cmd_link(a):
+    from . import campaign as C, link
+    db = C.connect(a.out)
+    if a.summarise:
+        link.summarise(a.out, log=print)
+    elif a.validate:
+        link.validate(a.out, db, n_true=a.n_true, n_other=a.n_other, workers=a.workers, log=print)
+    else:
+        link.run(a.out, db, workers=a.workers, log=print, research=not a.retest)
+    return 0
+
+
 def cmd_repeats(a):
     from . import campaign as C, orbit, repeats
     from pathlib import Path
@@ -573,6 +585,19 @@ def main(argv=None) -> int:
                                            "catalogued orbits, and the thermal model's calibration")
     q.add_argument("out", help="campaign directory")
     q.set_defaults(func=cmd_orbit_check)
+
+    q = sub.add_parser("link", help="link detections of one uncatalogued object months apart (links.json); "
+                                    "--validate: the same on catalogued asteroids")
+    q.add_argument("out", help="campaign directory")
+    q.add_argument("--validate", action="store_true", help="test on catalogued asteroids (link_validation.json)")
+    q.add_argument("--summarise", action="store_true",
+                   help="redo link_validation.json from the saved candidates (no search)")
+    q.add_argument("--retest", action="store_true",
+                   help="redo links.json from the last run's saved candidate pairs (no search)")
+    q.add_argument("--n-true", type=int, default=400, help="--validate: asteroids seen months apart")
+    q.add_argument("--n-other", type=int, default=800, help="--validate: asteroids seen once, as distractors")
+    q.add_argument("--workers", type=int, default=8)
+    q.set_defaults(func=cmd_link)
 
     q = sub.add_parser("repeats", help="group a campaign's detections of one object (neighbouring fields "
                                        "share exposures; by position and motion only) and fit one orbit to each")

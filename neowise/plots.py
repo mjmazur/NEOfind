@@ -1551,7 +1551,7 @@ def data(out, db=None, include_likely: bool = True, cache_path=None) -> dict:
             "progress": progress(out), "discovery": discovery_lag(db, discovery_cache(out), include_likely),
             "orbits": orbits(db, visits, out, include_likely), "compute": compute(out, db, visits),
             "neo_methods": _neo_methods(out, db, visits), "variable": _variable(out, db, include_likely),
-            "diameters": _diameters(out, db, visits, include_likely),
+            "diameters": _diameters(out, db, visits, include_likely), "links": _links(out),
             **_value(out, db, visits, include_likely)}
     by_id = (d["diameters"] or {}).pop("by_id", None)  # large: used here, not kept
     r_by_id = (d["diameters"] or {}).pop("r_by_id", None)
@@ -1569,6 +1569,16 @@ def _inertia(out, db, visits, include_likely, sizes) -> dict:
         return inertia.data(out, db, visits, include_likely, sizes)
     except Exception as e:  # doesn't lose the plots
         print(f"inertia: {type(e).__name__}: {e}")
+        return {}
+
+
+def _links(out) -> dict:
+    """Linking tracklets months apart (``link``): the validation and the search, as saved."""
+    from . import link
+    try:
+        return link.data(out)
+    except Exception as e:  # doesn't lose the plots
+        print(f"links: {type(e).__name__}: {e}")
         return {}
 
 
@@ -2452,7 +2462,7 @@ def plot_neo_methods(c: dict, path) -> Path:
 
 PLOTS = ("completeness", "motion", "gallery", "orbits", "astrometry", "discovery",
          "scores", "brightness", "vmag", "single_frame", "galactic", "ecliptic", "solar_system", "progress",
-         "stacking", "recovery", "wise_catalog", "orbit_gain", "sizes", "funnel", "yield", "review", "neo_methods", "variable", "variable_size", "variable_epochs", "diameters", "diameters_checks", "inertia")
+         "stacking", "recovery", "wise_catalog", "orbit_gain", "sizes", "funnel", "yield", "review", "neo_methods", "variable", "variable_size", "variable_epochs", "diameters", "diameters_checks", "inertia", "links")
 
 
 def render(name: str, d: dict, db, path) -> Path:
@@ -2479,6 +2489,9 @@ def render(name: str, d: dict, db, path) -> Path:
     if name == "inertia":
         from . import inertia
         return inertia.plot(d.get("inertia") or {}, path)
+    if name == "links":
+        from . import link
+        return link.plot(d.get("links") or {}, path)
     if name == "diameters_checks":
         from . import diameters
         return diameters.plot_checks(d["diameters"], path)

@@ -589,6 +589,51 @@ def _inertia(doc, d: dict, png: Path, plt):
                 f"{b['excess']:.3f}") for b in d["by_size"]], (18, 12, 22, 12, 12, 16), size=8)
 
 
+def _links(doc, d: dict, png: Path, plt):
+    """Linking detections of one uncatalogued object months apart: the validation, the search, the objects."""
+    from . import link as LK
+    if not d.get("val"):
+        return
+    doc.new()
+    r = d.get("run") or {}
+    doc.text("Linking detections months apart" + (f" ({len(r['objects'])} objects)" if r else ""), size=12,
+             weight="bold")
+    doc.text("A detection is a one-day arc; WISE sees a main-belt asteroid again five to seven months later. Each "
+             "tracklet (a detection, its repeats merged) has a cloud of possible orbits (ranging in distance and "
+             "radial speed), carried by an exact two-body step to every tracklet 3–250 days later. A later tracklet "
+             "inside the cloud's region of the sky, moving at the rate the cloud predicts there, is a candidate; one "
+             "orbit is then fitted to both (least squares, light time, a free offset per later tracklet for the "
+             f"planets' pull, prior {LK.PERTURB_ARCSEC:g}″ per 100 days). Then the brightness test: on the fitted "
+             "orbit, the NEATM diameter from each tracklet's W3 flux must agree, and where W4 is measured the W3/W4 "
+             "colour must match the orbit's distance from the Sun (only for tracklets at least "
+             f"{LK.COLOUR_MIN_GAP:g} days apart: over a few days the orbit fixes that distance too loosely).", gap=0.08)
+    doc.text(LK.text(d), gap=0.08)
+    cal = d["val"]["brightness_cal"]
+    doc.text(f"Brightness test calibrated on the true pairs: σ(ln D) = {cal['size_sig']:.3f} per tracklet (rotation, "
+             f"beaming), colour offset {cal['colour_off']:+.3f} and σ = {cal['colour_sig']:.3f} in ln(F3/F4) (thermal "
+             f"inertia, beaming; from pairs ≥ {LK.COLOUR_MIN_GAP:g} days apart); a pair fails beyond {LK.BRIGHT_Z:g}σ in either. Faint detections with fewer than "
+             f"{LK.MIN_OBS} PSF-fit positions use the stacked track's position in each frame it used "
+             f"(σ = {LK.TRACK_SIG:g}″). Files: OUT/{LK.LINKS}, OUT/{LK.VALIDATION}.", size=8.5, color=MUTE, gap=0.1)
+    try:
+        LK.plot(d, png)
+        img = plt.imread(str(png))
+        doc.image(png, max_h=min((A4[0] - 2 * MARGIN) * img.shape[0] / img.shape[1], 3.2))
+    except Exception as e:
+        doc.text(f"(the figure could not be drawn: {e})", color=MUTE)
+    rows = LK.objects_table(d)
+    if rows:
+        f = lambda x, fmt: "–" if x is None else format(x, fmt)
+        doc.text("The linked objects, best fit first", size=10, weight="bold", gap=0.04)
+        if any(not x["one_orbit"] for x in rows):
+            doc.text("*: no one orbit fits all its tracklets (χ²/dof is the best pair's), so at least one pair is false.",
+                     size=8.5, color=MUTE, gap=0.04)
+        doc.table(("detections", "first image", "arc (d)", "seen", "χ²/dof", "a (AU)", "e", "i (°)", "z size",
+                   "z colour"),
+                  [(x["ids"][:38], _date(x["mjd"]), f"{x['arc']:.1f}", x["seen"], f"{x['chi2_dof']:.2f}", f(x["a"], ".2f"),
+                    f(x["e"], ".2f"), f(x["i"], ".1f"), f(x["z_size"], ".1f"), f(x["z_colour"], ".1f")) for x in rows],
+                  (27, 17, 7, 5, 7, 7, 6, 6, 7, 7), size=7)
+
+
 def _variable(doc, v: dict, png: Path, plt):
     """Detections whose brightness changes a lot within the visit, with their light curves."""
     from . import variable as VA
@@ -869,6 +914,7 @@ def write_report(out, path=None, include_likely: bool = True, db=None, data=None
         _variable(doc, d.get("variable") or {}, Path(tmp) / "variable.png", plt)
         _diameters(doc, d.get("diameters") or {}, Path(tmp) / "diameters.png", plt)
         _inertia(doc, d.get("inertia") or {}, Path(tmp) / "inertia.png", plt)
+        _links(doc, d.get("links") or {}, Path(tmp) / "links.png", plt)
         _compute(doc, d.get("compute") or {})
 
         doc.new()

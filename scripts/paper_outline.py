@@ -363,18 +363,53 @@ def outline(n: dict, journal: str, title: str) -> str:
           "(Grav et al. 2011). digest2 takes H from a visible magnitude; here H comes from the W3 flux (the NEATM "
           "diameter at each trial orbit's distances, at albedos 0.06, 0.14 and 0.30), and, for comparison, from "
           "SkyBoT's predicted V for catalogued asteroids, as the MPC runs it.")
-    w("### 3.6 Precoveries")
+    w("### 3.6 Linking detections months apart")
+    lk = d.get("links") or {}
+    if lk.get("val"):
+        from neowise import link as LK
+        cal = lk["val"]["brightness_cal"]
+        w("- A detection is a one-day arc; WISE sees a main-belt asteroid again five to seven months later, when it "
+          "next comes to ~90° from the Sun, and nothing on a straight line carries that far. Each tracklet (a "
+          "detection, its repeats merged) has a cloud of possible orbits on a grid in distance and radial speed "
+          f"({LK.GRID[0]} × {LK.GRID[1]}, {LK.RHO[0]:g}–{LK.RHO[1]:g} AU), carried by an exact two-body step "
+          f"(universal variables) to every tracklet {LK.MIN_DT:g}–{LK.MAX_DT:g} days later. The later tracklet must "
+          "fall inside the region of the sky the cloud covers and move at the rate the cloud predicts there "
+          f"(within {LK.RATE_TOL:g}″/day, interpolated in the grid's triangles).")
+        w("- A candidate pair gets one orbit through all its positions (least squares, two-body with light time); "
+          "the planets, Jupiter above all, move a main-belt asteroid by tens of arcsec over months, so each later "
+          f"tracklet has a free offset with a Gaussian prior of {LK.PERTURB_ARCSEC:g}″ per 100 days. Linked: "
+          f"χ²/dof ≤ {LK.CHI2_MAX:g} and the brightness test.")
+        w("- The brightness test. On the fitted orbit each tracklet has a distance from the Sun and from WISE and a "
+          "phase angle; the NEATM diameter from its W3 flux must be the same at both epochs (σ = "
+          f"{cal['size_sig']:.2f} in ln D per tracklet, from rotation and beaming), and where W4 is measured "
+          f"(SNR ≥ {LK.COLOUR_SNR:g}) the W3/W4 colour must match NEATM's at that distance from the Sun (offset "
+          f"{cal['colour_off']:+.2f}, σ = {cal['colour_sig']:.2f} in ln(F3/F4), which includes thermal inertia); "
+          f"a pair fails beyond {LK.BRIGHT_Z:g}σ in either. The colour is tested only for tracklets at least "
+          f"{LK.COLOUR_MIN_GAP:g} days apart: over a few days two one-day arcs fix the distance from the Sun too "
+          "loosely for it to test the link"
+          + (f", and in the validation it would have rejected {cu['true_fail']} of {cu['true']} true pairs that close "
+             f"while {cu['false']} false ones fitted at all" if (cu := lk["val"].get("colour_untested")) else "")
+          + ". The widths come from the true pairs of the validation.")
+        w(f"- Faint detections with fewer than {LK.MIN_OBS} frames measured by a PSF fit use the stacked track's "
+          f"position in each frame the search used (σ = {LK.TRACK_SIG:g}″; the track and the PSF fits agree to "
+          "~1″ at the faint end).")
+        w("- Validation: the same search on catalogued asteroids as if they were not, those seen months apart "
+          "mixed with twice as many seen once, as distractors; the false links per pair tried, by gap, scale to the "
+          "search on the uncatalogued detections (figure: links).")
+    else:
+        w("- [Not run yet: `neowise link OUT --validate`, then `neowise link OUT`.]")
+    w("### 3.7 Precoveries")
     w("- For catalogued detections: earliest MPC observation, existing WISE (C51) observations of the same "
       "exposures, Horizons' predicted position and uncertainty at each frame; a precovery \"adds\" when the 2010 "
       "prediction's 3σ exceeds ~1.5\".")
     cp = d.get("compute") or {}
     if cp.get("visits"):
-        w("### 3.7 Computing")
+        w("### 3.8 Computing")
         w(f"- {P.compute_text(cp)}")
     w("")
     w("## 4 Results")
     w("")
-    w(f"- Searched {n['visits']:,} visits on {n['fields']:,} fields in {n['hours']:,.0f} worker-hours (Section 3.7).")
+    w(f"- Searched {n['visits']:,} visits on {n['fields']:,} fields in {n['hours']:,.0f} worker-hours (Section 3.8).")
     w(f"- Completeness: {comp['found']:,} of {comp['n']:,} catalogued asteroids crossing the fields found "
       f"({_pct(comp['found'], comp['n'])}); {comp['found_bright']:,} of {comp['n_bright']:,} "
       f"({_pct(comp['found_bright'], comp['n_bright'])}) above a predicted stacked SNR of {comp['snr_floor']:g} "
@@ -452,6 +487,11 @@ def outline(n: dict, journal: str, title: str) -> str:
     if ti.get("by_size"):
         from neowise import inertia as IN
         w(f"- Thermal inertia, a pilot: {IN.text(ti)} (figure: inertia)")
+    lk = d.get("links") or {}
+    if lk.get("val"):
+        from neowise import link as LK
+        w(f"- Linking detections months apart: {LK.text(lk)} (figure: links)"
+          + (" (table: links)" if (lk.get("run") or {}).get("objects") else ""))
     nm = d.get("neo_methods") or {}
     if nm.get("catalogued"):
         from neowise import digest2 as D2
@@ -639,14 +679,20 @@ FIGURES = [  # (name, label, caption); rendered by ``plots.render`` unless noted
                                "Left: the mean by diameter (null for spins of both senses). Middle: its spread "
                                "(robust) against the photometric noise. Right: the asteroids larger than 6 km, "
                                "against the same pairs with photometric noise only."),
+    ("links", "fig:links", "Linking tracklets months apart, validated on catalogued asteroids treated as unknown. "
+                           "Left: χ²/dof of one orbit fitted to two tracklets, for the pairs of one asteroid (true) "
+                           "and of two (false) that pass the candidate stage; dashed, the threshold. Middle: of the "
+                           "pairs under it, the difference in the NEATM diameter from W3 between the two epochs, on "
+                           "the fitted orbit; dashed, the 3σ limit. Right: false links per million pairs tried, by "
+                           "the time between the tracklets, with the orbit fit alone and with the brightness test."),
 ] + [(k, f"fig:{k}", V.DESCRIPTIONS[k]) for k in V.NAMES]  # drawn at print size already (``value``)
 FIG_ALIAS = {"gallery": "examples", "sheet": "examples", "before discovery": "discovery", "wise catalogue": "wise_catalog",
              "orbit gain": "orbit_gain", "solar system": "solar_system",
              "single frame": "single_frame", "neo methods": "neo_methods", "variable": "variable",
              "diameters": "diameters", "variable size": "variable_size", "variable epochs": "variable_epochs",
-             "diameters checks": "diameters_checks", "inertia": "inertia"}
+             "diameters checks": "diameters_checks", "inertia": "inertia", "links": "links"}
 UNICODE = [("µ", r"\textmu{}"), ("σ", r"$\sigma$"), ("χ²", r"$\chi^2$"), ("°", r"$^\circ$"), ("″", r"\arcsec{}"),
-           ("′", r"\arcmin{}"), ("→", r"$\rightarrow$"), ("±", r"$\pm$"), ("≥", r"$\geq$"), ("≈", r"$\approx$"), ("×", r"$\times$"),
+           ("′", r"\arcmin{}"), ("→", r"$\rightarrow$"), ("±", r"$\pm$"), ("≥", r"$\geq$"), ("≤", r"$\leq$"), ("≈", r"$\approx$"), ("×", r"$\times$"),
            ("Δ", r"$\Delta$"), ("η", r"$\eta$"), ("α", r"$\alpha$"), ("−", r"$-$"), ("—", "---"), ("–", "--"), ("²", r"$^2$"), ("~", r"$\sim$")]
 
 
@@ -1176,6 +1222,31 @@ Comet & & image (UTC) & RA ($^\circ$) & Dec ($^\circ$) & rate ($^\circ$\,d$^{-1}
 \end{table*}
 """)
     t += _neo_tables(n)
+    lk = n["data"].get("links") or {}
+    if (lk.get("run") or {}).get("objects"):
+        from neowise import link as LK
+        rows = LK.objects_table(lk)
+        body = "\n".join(
+            f"{tex_escape(x['ids'][:40])} & {_mjd_date(x['mjd'])[:10]} & {x['arc']:.1f} & {x['seen'].replace('*', '$^a$')} & "
+            f"{x['chi2_dof']:.2f} & {_num(x['a'], '.2f')} & {_num(x['e'], '.2f')} & {_num(x['i'], '.1f')} & "
+            f"{_num(x['z_size'], '.1f')} & {_num(x['z_colour'], '.1f')} \\\\" for x in rows)
+        e = lk["run"].get("expected_false") or {}
+        t.append(r"""\begin{table*}
+\centering
+\caption{Uncatalogued detections linked months apart""" + (f" (the {len(rows)} best fits)" if len(lk["run"]["objects"]) > len(rows) else "") + r""": the detections of each
+tracklet (repeats joined by commas, tracklets by +), the first image, the arc, the number of tracklets, $\chi^2$/dof
+of one orbit through all of them, its elements (poorly determined over a few days), and the size and colour
+mismatches in $\sigma$ (--: not testable).""" + (r" $^a$No one orbit fits all its tracklets ($\chi^2$/dof is the best pair's), so at least one pair is false." if any(not x["one_orbit"] for x in rows) else "") + (f" At the validation's rate {e['with_brightness']:.1f} false links are expected among them." if e else "") + r"""}
+\label{tab:links}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrrrrr}
+\hline
+Detections & first image & arc (d) & seen & $\chi^2$/dof & $a$ (AU) & $e$ & $i$ ($^\circ$) & $z$ size & $z$ colour \\
+\hline
+""" + body + r"""
+\hline
+\end{tabular*}
+\end{table*}
+""")
     va = n["data"].get("variable") or {}
     if va.get("flagged"):
         rows = va["flagged"][:VA.TABLE_MAX]
@@ -1364,6 +1435,8 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
         author = _author_tex("mnras")
     elif journal == "aastex":
         head = r"""\documentclass[twocolumn]{aastex631}
+\extrafloats{100}
+\maxdeadcycles=1000
 \usepackage{textcomp}
 \usepackage{amssymb}
 \usepackage{tikz}
