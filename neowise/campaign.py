@@ -93,6 +93,7 @@ FETCH_TRIES = 3  # downloads of a visit tried this many times in a row (2 min ap
 FETCH_DEFER_S = 3600.0  # ... before it goes back in the queue for an hour, so one stuck visit can't hold up the rest
 FETCH_MAX_DEFERS = 12  # put back this many times: failed (``campaign retry-failed`` requeues it)
 OUTAGE_DEFERS = 3  # this many visits in a row put back: the archive is down, wait 10 min
+FETCH_STATES = ("running", "waiting", "yielding")  # downloads (network, SkyBoT; no GPU) go on in these
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -552,8 +553,9 @@ class Settings:
     min_frames: int = 5
     w4_min: float = W4_MIN_SCORE
     keep_fits: bool = False
-    prefetch: int = 4
+    prefetch: int = 15  # visits fetched ahead of the searches (~60 MB each, both bands), to ride out slow spells at IRSA
     fetchers: int = 3  # visits downloaded at a time (each over 4 connections to IRSA)
+    source: str = "s3"  # "s3": image and uncertainty frames from AWS S3 cut to IBE's box; "ibe": all from IBE
     max_attempts: int = 3
     automate: str = ""  # "wait" / "now": the controller's SLAVEMSGs decide, not --hours (automate.py)
     udp_port: int = 17633
@@ -581,6 +583,7 @@ class Campaign:
         self.current = {}  # worker -> (visit dir, redo)
         self.stop = threading.Event()
         self.active = threading.Event()
+        self.fetching = threading.Event()  # downloads go on while waiting or yielding (network only), not paused
         self.state = "starting"
         self.reason = ""
         self.gpu_users: List[str] = []
@@ -652,14 +655,16 @@ class Campaign:
             self._active_since = None
         self.state, self.reason = state, reason
         (self.active.set if state == "running" else self.active.clear)()
+        (self.fetching.set if state in FETCH_STATES else self.fetching.clear)()
 
     def active_seconds(self) -> float:
         extra = time.time() - self._active_since if self._active_since else 0.0
         return self.meta("active_seconds", 0.0) + extra
 
-    def _wait_active(self) -> None:
+    def _wait_active(self, fetch: bool = False) -> None:
+        """Until the searches may run (``fetch``: until downloads may)."""
         while not self.stop.is_set():
-            if self.active.wait(5):
+            if self.active.wait(5) or (fetch and self.fetching.is_set()):
                 return
         raise Interrupted("stopping")
 
@@ -675,9 +680,10 @@ class Campaign:
         return self.data / tag / Time(mjd, format="mjd").strftime("%Y%m%d")
 
     def _retrying(self, what, fn, tries=36, wait=600.0):
-        """``fn()``, retried every ``wait`` s through IRSA/SkyBoT outages."""
+        """``fn()``, retried every ``wait`` s through IRSA/SkyBoT outages
+        (only fetchers call it: it waits for downloads to be allowed)."""
         for attempt in range(tries):
-            self._wait_active()
+            self._wait_active(fetch=True)
             try:
                 return fn()
             except (Interrupted, _Missing):
@@ -763,7 +769,8 @@ class Campaign:
         jobs = [(3, fr3, d3)] + ([(4, fr4, d4)] if fr4 is not None else [])
         with ThreadPoolExecutor(len(jobs)) as ex:
             futs = [(band, fr, ex.submit(download_visit, fr, d, center=(ra, dec), size_deg=self.s.size,
-                                         workers=4 // len(jobs)))
+                                         workers=4 if self.s.source == "s3" else 4 // len(jobs),
+                                         source=self.s.source))
                     for band, fr, d in jobs]
         errors = [(band, fr, f.exception()) for band, fr, f in futs if f.exception() is not None]
         for band, fr, e in errors:
@@ -843,14 +850,17 @@ class Campaign:
             return None, field
 
     def fetcher(self, k: int = 0) -> None:
-        """Keep ``prefetch`` visits fetched ahead of the searches; the
+        """Keep ``prefetch`` visits fetched ahead of the searches, also
+        while the searches wait (a detection run, outside the hours) or
+        yield the GPU, so they start at full speed again; not while
+        paused by the user. The
         ``fetchers`` fetcher threads each download a different visit (or
         list a different field). A visit whose downloads keep failing is
         put back in the queue for an hour and the next one fetched instead."""
         put_back = 0  # visits in a row
         while not self.stop.is_set():
             try:
-                self._wait_active()
+                self._wait_active(fetch=True)
                 if self._count("SELECT COUNT(*) FROM visits WHERE status='fetched'") >= self.s.prefetch:
                     self._sleep(5)
                     continue

@@ -179,14 +179,16 @@ def test_backfill_sheets_redoes_searched_visits_first(tmp_path):
 def test_pause_and_window_deactivate(tmp_path):
     camp = _campaign(tmp_path)
     camp._update_active()
-    assert camp.active.is_set() and camp.state == "running"
+    assert camp.active.is_set() and camp.fetching.is_set() and camp.state == "running"
     C.set_control(camp.out, paused=True, reason="GPU needed")
     camp._update_active()
     assert not camp.active.is_set() and camp.state == "paused" and "GPU needed" in camp.reason
+    assert not camp.fetching.is_set()  # paused by the user: no downloads either
     C.set_control(camp.out, paused=False)
     camp.s.hours = "0-0:01" if datetime.now().hour or datetime.now().minute > 0 else "1-2"
     camp._update_active()
-    assert camp.state == "waiting"
+    assert camp.state == "waiting" and not camp.active.is_set()
+    assert camp.fetching.is_set()  # the queue fills while the searches wait
 
 
 def test_run_requeues_interrupted_searches(tmp_path):
@@ -752,8 +754,8 @@ def test_fetch_visit_downloads_both_bands_and_asks_skybot_once(tmp_path, monkeyp
     missing = {(3, lost3), (4, lost4)}
     calls = []
 
-    def fake_download(frs, out, center=None, size_deg=None, workers=4, log=None):
-        calls.append((frs[0].band, workers, len(frs)))
+    def fake_download(frs, out, center=None, size_deg=None, workers=4, log=None, source="ibe"):
+        calls.append((frs[0].band, workers, len(frs), source))
         Path(out).mkdir(parents=True, exist_ok=True)
         for f in frs:
             if (f.band, f.frame_id) not in missing:
@@ -773,7 +775,8 @@ def test_fetch_visit_downloads_both_bands_and_asks_skybot_once(tmp_path, monkeyp
     monkeypatch.setattr(download, "download_visit", fake_download)
     monkeypatch.setattr(wcli, "_known", fake_known)
     camp.fetch_visit(camp.sql("SELECT * FROM visits")[0])
-    assert calls[0][:2] == (3, 2) and calls[1][:2] == (4, 2)  # both bands at once, 2 connections each
+    assert calls[0][:2] == (3, 4) and calls[1][:2] == (4, 4)  # both bands at once, 4 connections each (S3)
+    assert {c[3] for c in calls} == {"s3"}
     assert not any(d3.glob(f"{lost3}-*")) and not any(d4.glob(f"{lost3}-*"))  # its W4 twin removed too
     assert not any(d4.glob(f"{lost4}-*")) and len(list(d3.glob(f"{lost4}-*"))) == 3  # only W4 lacks it
     assert len(list(d3.glob("*-int-*"))) == 5 and len(list(d4.glob("*-int-*"))) == 4

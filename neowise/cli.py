@@ -197,7 +197,7 @@ def cmd_campaign(a):
                    yield_gpu=a.yield_gpu, yield_min_mib=a.yield_min_mib, yield_ignore=a.yield_ignore,
                    stack_rate_max=a.stack_rate_max, size=a.size, tables=a.tables,
                    w4_min=a.w4_min, keep_fits=a.keep_fits, lat_max=a.lat_max, wide_share=a.wide_share,
-                   fetchers=a.fetchers)
+                   fetchers=a.fetchers, prefetch=a.prefetch, source=a.source)
     camp = C.Campaign(a.output, s, log=_log)
     if a.fields:
         fields = []
@@ -511,6 +511,13 @@ def main(argv=None) -> int:
     q.add_argument("--threads", type=int, default=d.threads, help="CPU threads per search (default: CPUs / jobs)")
     q.add_argument("--fetchers", type=int, default=d.fetchers,
                    help=f"visits downloaded at a time, 4 connections to IRSA each (default {d.fetchers})")
+    q.add_argument("--source", choices=("s3", "ibe"), default=d.source,
+                   help="s3: the image and uncertainty frames from IRSA's public copy on AWS S3, cut to the box of "
+                        "IBE's mask cutout (the same files, fewer requests to IBE); ibe: every file from IBE "
+                        f"(default {d.source})")
+    q.add_argument("--prefetch", type=int, default=d.prefetch,
+                   help=f"visits kept downloaded ahead of the searches, also during pauses for detection runs "
+                        f"(default {d.prefetch})")
     q.add_argument("--gpu-limit", type=float, default=d.gpu_limit,
                    help=f"share of the GPU searches may use (default {d.gpu_limit})")
     q.add_argument("--no-yield-gpu", dest="yield_gpu", action="store_false",
