@@ -303,6 +303,14 @@ def cmd_orbit_check(a):
     return 0
 
 
+def cmd_comets(a):
+    from . import cometness
+    if a.fetch:
+        cometness.fetch_comets(a.out)
+    cometness.score(a.out, workers=a.workers)
+    return 0
+
+
 def cmd_node(a):
     from . import node as N
     if a.action == "assign":
@@ -614,6 +622,14 @@ def main(argv=None) -> int:
                                            "catalogued orbits, and the thermal model's calibration")
     q.add_argument("out", help="campaign directory")
     q.set_defaults(func=cmd_orbit_check)
+
+    q = sub.add_parser("comets", help="how comet-like each uncatalogued detection is: the apparent orbit's "
+                                      "Bayes factor (comet over asteroid orbits), extendedness, and the tracks the "
+                                      "extended-source cut dropped (comet_scores.json)")
+    q.add_argument("out", help="campaign directory")
+    q.add_argument("--fetch", action="store_true", help="fetch the comet orbits from JPL again (comet_prior.json)")
+    q.add_argument("--workers", type=int, default=8)
+    q.set_defaults(func=cmd_comets)
 
     q = sub.add_parser("node", help="a chunk of the campaign searched on another machine: assign fields to it, "
                                     "set it up, pack its results, merge them back (neowise/node.py)")

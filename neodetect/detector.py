@@ -243,9 +243,11 @@ class DetectionResult:
     pre: Optional[Preprocessed] = field(default=None, repr=False)
     evaluator: Optional[TrackEvaluator] = field(default=None, repr=False)
     t_ref: float = 0.0
+    extended: List[dict] = field(default_factory=list)  # tracks the extended cut dropped (``_extended_list``)
 
     def to_dict(self):
-        return {"config": self.config, "stats": self.stats, "detections": self.detections}
+        return {"config": self.config, "stats": self.stats, "detections": self.detections,
+                "extended": self.extended}
 
 
 def attach_companion(seq: Sequence, cfg: "DetectorConfig", log=None):
@@ -583,7 +585,8 @@ def detect(seq: Sequence, cfg: DetectorConfig = None, log=None) -> DetectionResu
         static_z = None
 
     def refine_seed(tr):
-        """(refined track or None, why it was dropped or None, kept as strong curved)."""
+        """(refined track or None, why it was dropped or None, kept as strong curved); dropped as
+        extended: ((the track, its extendedness), "extended", ...), for ``_extended_list``."""
         r = evaluator.refine(tr, accel_max=_accel_bound_px(cfg, tr.speed, scale))
         kept = False
         if r is not None and r.n_used < cfg.accel_min_frames and (r.track.ax or r.track.ay):
@@ -620,12 +623,13 @@ def detect(seq: Sequence, cfg: DetectorConfig = None, log=None) -> DetectionResu
         if cfg.extended_max:
             ext = _extendedness(r, pre, times, cfg.extended_k)
             if ext is not None and ext > cfg.extended_max:
-                return None, "extended", kept
+                return (r, ext), "extended", kept  # not a detection; kept aside (an active comet is extended)
         return r, None, kept
 
     # Each seed is refined independently: spread them over the cores (the
     # results, in order, are the same as one after another).
     refined: List[TrackScore] = []
+    extended_rejects: list = []  # (track, extendedness) of the tracks the extended cut dropped
     kept_curved = set()
     why = {"inconsistent": 0, "star_noise": 0, "single_frame": 0, "static": 0, "extended": 0}
     n_kept_curved = 0
@@ -633,6 +637,9 @@ def detect(seq: Sequence, cfg: DetectorConfig = None, log=None) -> DetectionResu
         n_kept_curved += kept
         if reason is not None:
             why[reason] += 1
+        if reason == "extended":
+            extended_rejects.append(r)
+            r = None
         if r is not None:
             refined.append(r)
             if kept:
@@ -688,8 +695,12 @@ def detect(seq: Sequence, cfg: DetectorConfig = None, log=None) -> DetectionResu
     else:
         phot = [None] * len(final)
     detections = [to_detection(r, reg, pre, cfg, apc["apcorr"], offsets, phot=p) for r, p in zip(final, phot)]
+    for r, d in zip(final, detections):  # how extended each one is (the cut is at cfg.extended_max)
+        ext = _extendedness(r, pre, times, cfg.extended_k)
+        d["extendedness"] = None if ext is None else round(float(ext), 3)
     return DetectionResult(detections=detections, config=cfg.to_dict(), stats=stats,
-                           reg=reg, pre=pre, evaluator=evaluator, t_ref=t_ref)
+                           reg=reg, pre=pre, evaluator=evaluator, t_ref=t_ref,
+                           extended=_extended_list(extended_rejects, reg, pre, cfg, apc["apcorr"], offsets, times))
 
 
 def _release_shared_frames(r: TrackScore, accepted: List[TrackScore], evaluator: TrackEvaluator,
@@ -710,6 +721,28 @@ def _release_shared_frames(r: TrackScore, accepted: List[TrackScore], evaluator:
     if not (shared & r.used).any():
         return r
     return evaluator.score(r.track, used=r.used & ~shared)
+
+
+EXTENDED_KEEP = 100  # extended rejects kept per visit, strongest first
+
+
+def _extended_list(rejects, reg, pre, cfg, apcorr, offsets, times) -> List[dict]:
+    """The tracks the extended-source cut dropped, one per object
+    (strongest first, at most ``EXTENDED_KEEP``), in brief: position at
+    the reference time, motion, score, flux, frames used and how extended
+    (an active comet is extended: these are where one would be)."""
+    out, kept = [], []
+    for r, ext in sorted(rejects, key=lambda x: -x[0].score):
+        if any(same_track(k.track, r.track, times[r.used | k.used]) for k in kept):
+            continue
+        kept.append(r)
+        d = to_detection(r, reg, pre, cfg, apcorr, offsets)
+        out.append({k: d.get(k) for k in ("ra_deg", "dec_deg", "t_ref_mjd", "rate_deg_day", "rate_arcsec_hr",
+                                          "pa_deg", "score", "flux", "mag", "n_frames_used")}
+                   | {"extendedness": round(float(ext), 3)})
+        if len(out) >= EXTENDED_KEEP:
+            break
+    return out
 
 
 def to_detection(r: TrackScore, reg: Registered, pre: Preprocessed,
