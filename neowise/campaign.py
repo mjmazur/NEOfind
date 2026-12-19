@@ -436,16 +436,18 @@ def w4_gate(visit_dir, min_score: float = W4_MIN_SCORE, log=print) -> dict:
 def blind_sheets(visit_dir, log=print) -> int:
     """A cutout sheet for every detection, without its catalogue match
     (``BLIND_DIR``/detNNN.png): the blind review sees catalogued and
-    unknown objects alike. Needs the visit's FITS files."""
+    unknown objects alike. Needs the visit's FITS files; with the W4
+    twin's, the sheets have W4 stacks too."""
     from neodetect.cli import _review_frames
-    from neodetect.review import write_sheet
+    from neodetect.review import companion_frames, write_sheet
     vdir = Path(visit_dir)
     doc = json.loads((vdir / "detections.json").read_text())
     rows = [i for i, d in enumerate(doc["detections"]) if d["detected"]]
     if rows:
         seq = _review_frames(doc, vdir)
+        w4 = companion_frames(doc, vdir)
         for i in rows:
-            write_sheet(seq.frames, doc, i, vdir / BLIND_DIR / f"det{i:03d}.png", blind=True)
+            write_sheet(seq.frames, doc, i, vdir / BLIND_DIR / f"det{i:03d}.png", blind=True, w4_frames=w4)
     log(f"{len(rows)} blind sheet(s) in {vdir / BLIND_DIR}")
     return len(rows)
 

@@ -390,7 +390,12 @@ sheet per suspect to `DIR/review/` (`index.html` shows them all):
   while a blob from one or two frames shows in one half only, or off the
   crosshair. On faint detections at the score floor (~8), confirmed
   catalogued asteroids show in both halves and a discarded detection
-  in one. Under the last panel: the
+  in one;
+- on the campaign's blind sheets (since 2026-12-19, when the W4 twin's
+  images are still there), the same three stacks in W4 with purple
+  borders, from the W4 exposures of the frames used. W4 is a separate
+  detector, so a W3 artefact doesn't show there; its PSF is twice W3's
+  and noisier, so a faint mover may not either. Under the last panel: the
   object's name, discovery date and site (JPL Small-Body Database, cached
   in `review/discovery.json`; `--all` makes sheets for known objects too)
   and V magnitude, or "not catalogued".
@@ -1115,6 +1120,19 @@ print size, 7 inches wide, with a sentence of the current numbers each):
 - **Review reliability**: from the game's blind record, by track score:
   catalogued test cards called real, decoys discarded, and cards not
   catalogued called real.
+- **Real share** (`purity.py`): how many of the uncatalogued detections
+  are real, by verdict, by track score and by number of frames. The
+  catalogued test cards show how a real object of each score and frame
+  count is answered; the uncatalogued cards in the same cell are fitted
+  as a mixture of such real objects and false ones (answered with one mix
+  of their own in every cell). 95% intervals from a bootstrap, with how
+  often a false one is confirmed (which the data hardly constrain) drawn
+  from its likelihood; the fit by score alone is kept for comparison.
+  Two checks independent of the review: chance alignments in
+  time-scrambled copies of past visits, and detections found again in
+  another visit more than a day later against what catalogued asteroids
+  of the same score show. Cached in `OUT/purity.json`, refitted after
+  100 new blind answers or 12 hours (about a minute).
 
 The review page computes the plots' data at most once a minute, or again
 when its own verdicts or the lookups' files change.

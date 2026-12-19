@@ -43,13 +43,14 @@ import numpy as np
 
 from . import plots as P
 
-NAMES = ("stacking", "recovery", "wise_catalog", "orbit_gain", "sizes", "funnel", "yield", "review")
+NAMES = ("stacking", "recovery", "wise_catalog", "orbit_gain", "sizes", "funnel", "yield", "review", "purity")
 TITLES = {"stacking": "Stacking against single frames", "recovery": "Recovery of the catalogued asteroids",
           "wise_catalog": "Against WISE's own catalogue", "orbit_gain": "What the detections add to orbits",
           "sizes": "Sizes from the thermal flux", "funnel": "From frames to findings",
-          "yield": "Yield and the whole 2010 sky", "review": "How reliable the blind review is"}
+          "yield": "Yield and the whole 2010 sky", "review": "How reliable the blind review is",
+          "purity": "How many of the uncatalogued are real"}
 SHORT = {"stacking": "Stacking", "recovery": "Recovery", "wise_catalog": "WISE's catalogue", "orbit_gain": "Orbit gain",
-         "sizes": "Sizes", "funnel": "Funnel", "yield": "Yield", "review": "Review reliability"}
+         "sizes": "Sizes", "funnel": "Funnel", "yield": "Yield", "review": "Review reliability", "purity": "Real share"}
 DESCRIPTIONS = {  # what each figure shows: the page's hint, the report's and the paper's caption
     "stacking": "Each detection's stacked signal (its track score) against its strongest single frame (a), and the number "
                 "of frames on which it reaches 5σ (b). Below the dashed line no single frame shows it at 5σ; a search that "
@@ -82,6 +83,13 @@ DESCRIPTIONS = {  # what each figure shows: the page's hint, the report's and th
     "review": "The blind review's answers by track score: catalogued asteroids (test cards) called real, decoys (a "
               "catalogued asteroid's track with its motion reversed) discarded, and detections not catalogued called "
               "real. Score bins with fewer than 8 cards are not drawn. Bars: 68% intervals.",
+    "purity": "The share of the uncatalogued detections that are real, by track score (a) and number of frames (b): of "
+              "those confirmed, of those judged likely, and of all of them before review. From the blind review: the "
+              "catalogued test cards show how a real object of that score (frames) is answered, the uncatalogued cards "
+              "are fitted as a mixture of such real objects and false ones answered alike in every bin. Dashed: chance "
+              "alignments passing the thresholds in time-scrambled copies of past visits, per uncatalogued detection of "
+              "the same visits. Bands: 95% intervals (bootstrap, and how often a false one is confirmed drawn from its "
+              "likelihood). Grey numbers: uncatalogued cards per bin.",
 }
 ASSOC_NAME = "wise_assoc.json"
 DIAM_NAME = "neowise_diameters.json"
@@ -775,7 +783,17 @@ def data(out, db, visits: dict, include_likely=True) -> dict:
     return {"stacking": stacking(out, db, visits, include_likely), "recovery": recovery(visits),
             "wise_catalog": wise_catalog(out, visits), "orbit_gain": orbit_gain(out, db, include_likely),
             "sizes": sizes(out, db, visits, include_likely), "funnel": funnel(out, db, visits),
-            "yield": yield_(out, db), "review": review(out, db)}
+            "yield": yield_(out, db), "review": review(out, db), "purity": purity(out, db)}
+
+
+def purity(out, db) -> dict:
+    """``purity.load``: cached, refitted now and then (it takes a minute or two)."""
+    from . import purity as PU
+    try:
+        return PU.load(out, db)
+    except Exception as e:  # doesn't lose the other figures
+        print(f"purity: {type(e).__name__}: {e}")
+        return {"n": 0}
 
 
 # ---------------------------------------------------------------- one sentence each
@@ -854,6 +872,9 @@ def headlines(d: dict) -> dict:
         h["review"] = (f"Blind, reviewers called {_pc(*t['known'])} of {t['known'][1]} catalogued test cards real and "
                        f"discarded {_pc(*t['decoy'])} of {t['decoy'][1]} decoys; of the cards not catalogued, "
                        f"{_pc(*t['new'])} were called real.")
+    if (d.get("purity") or {}).get("n"):
+        from . import purity as PU
+        h["purity"] = PU.headline(d["purity"])
     return h
 
 
@@ -1195,9 +1216,43 @@ def plot_review(v: dict, path) -> Path:
     return _done(plt, fig, path)
 
 
+def plot_purity(u: dict, path) -> Path:
+    from . import purity as PU
+    plt, fig, axes = _fig(3.2, ncols=2, sharey=True)
+    for ax, key, xl, labels, letter in (
+            (axes[0], "score", "track score (σ)", None, "a"), (axes[1], "frames", "frames in the track", PU.FRAME_LABELS, "b")):
+        m = u.get(key)
+        if not m:
+            continue
+        x = np.arange(len(m["pi"][1]))
+        for lo, md, hi, col, lab in ((np.array(m["pur"][0])[:, 0], np.array(m["pur"][1])[:, 0], np.array(m["pur"][2])[:, 0], CAT, "confirmed"),
+                                     (np.array(m["pur"][0])[:, 1], np.array(m["pur"][1])[:, 1], np.array(m["pur"][2])[:, 1], NEW, "likely"),
+                                     (m["pi"][0], m["pi"][1], m["pi"][2], "#52514e", "all, before review")):
+            ax.fill_between(x, lo, hi, color=col, alpha=0.16, lw=0)
+            ax.plot(x, md, "o-", color=col, lw=1.6, ms=3.5, label=lab)
+        c = (u.get("chance") or {}).get(key)
+        if c:
+            f, n = np.array(c["false"]), np.array(c["uncatalogued"])
+            ax.plot(x, np.where(n > 0, f / np.maximum(n, 1), np.nan), "s--", color="#0b0b0b", lw=1.0, ms=3,
+                    label="chance alignments")
+        for i, k in enumerate(m["cards"]):
+            ax.text(i, 0.015, f"{sum(k)}", ha="center", fontsize=5.5, color=GREY)
+        e = u["score_edges" if key == "score" else "frame_edges"]
+        ticks = labels or ([f"<{e[0]}"] + [f"{a}" if b - a == 1 else f"{a}–{b}" for a, b in zip(e[:-1], e[1:])] + [f"≥{e[-1]}"])
+        ax.set_xticks(x)
+        ax.set_xticklabels(ticks, fontsize=7, rotation=30)
+        ax.set_xlabel(xl)
+        ax.set_ylim(0, 1.03)
+        _letter(ax, letter)
+        _st(ax)
+    axes[0].set_ylabel("share real")
+    _legend(axes[1], fontsize=6.5, frameon=False, loc="center right")
+    return _done(plt, fig, path)
+
+
 PLOTTERS = {"stacking": plot_stacking, "recovery": plot_recovery, "wise_catalog": plot_wise_catalog,
             "orbit_gain": plot_orbit_gain, "sizes": plot_sizes, "funnel": plot_funnel, "yield": plot_yield,
-            "review": plot_review}
+            "review": plot_review, "purity": plot_purity}
 
 
 def render(name: str, d: dict, path) -> Path:

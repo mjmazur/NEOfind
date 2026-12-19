@@ -347,8 +347,34 @@ def stack_panels(used, fwhm_px: float) -> list:
     return out
 
 
+def companion_frames(doc: dict, visit_dir, band: str = "4") -> Optional[list]:
+    """The ``band`` twin's frames (``confirm.companion_dir``: same exposures)
+    in the order of ``doc``'s frames, None where the twin lacks one; None
+    without the twin's images."""
+    from .confirm import companion_dir
+    from .io import load_sequence
+    comp = companion_dir(visit_dir, band)
+    if comp is None:
+        return None
+    try:
+        tw = load_sequence(str(comp)).frames
+    except Exception:  # an unreadable twin: the sheet goes without it
+        return None
+    mjd = [f["mjd"] for f in doc["frames"]] if doc.get("frames") else \
+        [f["mjd"] for f in doc["detections"][0]["frames"]] if doc.get("detections") else []
+    out = []
+    for m in mjd:
+        j = min(range(len(tw)), key=lambda q: abs(tw[q].mjd - m)) if tw else None
+        out.append(tw[j] if j is not None and abs(tw[j].mjd - m) < 1e-5 else None)
+    return out if sum(f is not None for f in out) >= 2 else None
+
+
+W4_BORDERS = ((200, 120, 255), (150, 110, 210))  # the W4 stack, its even/odd halves
+
+
 def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
-                max_cols: int = 9, info: Optional[dict] = None, blind: bool = False) -> Path:
+                max_cols: int = 9, info: Optional[dict] = None, blind: bool = False,
+                w4_frames: Optional[list] = None) -> Path:
     """PNG contact sheet for detection ``i``: per frame, the image (upper)
     and the difference (lower) around the track, north up, marked at its
     position; frames the score didn't use have an orange border, masked
@@ -362,7 +388,15 @@ def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
     artefact on one or two frames in one. ``info`` (``sheet_info``) is
     written under it: name, discovery date and site, V magnitude. ``blind``
     leaves out everything from the catalogue (status, name, ``info``), for
-    a review that doesn't know which detections are catalogued objects."""
+    a review that doesn't know which detections are catalogued objects.
+
+    ``w4_frames`` (``companion_frames``: the W4 twin, aligned with
+    ``frames``) adds the same three stacks in W4 (purple borders), from the
+    W4 exposures of the frames used: W4 is a separate detector, so an
+    artefact of the W3 one doesn't show there, while an asteroid is
+    usually as bright or brighter at 22 um. Its single frames aren't
+    drawn: at twice W3's PSF and with more noise a faint mover seldom
+    shows on one."""
     import warnings
     from PIL import Image, ImageDraw
     from .io import default_psf_fwhm_arcsec
@@ -374,6 +408,18 @@ def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
         used = [s for s in st if d["frames"][s[0]]["used"]]
         fwhm_px = default_psf_fwhm_arcsec(frames[0]) / doc["stats"]["pixel_scale_arcsec"]
         stacks = stack_panels(used, fwhm_px)
+        w4 = []
+        if w4_frames is not None:
+            idx = [k for k, f in enumerate(w4_frames) if f is not None and k < len(d["frames"])]
+            d4 = dict(d, frames=[d["frames"][k] for k in idx])
+            if sum(f["used"] for f in d4["frames"]) >= 2:
+                f4 = [w4_frames[k] for k in idx]
+                st4 = stamps(f4, d4, half, doc["stats"]["pixel_scale_arcsec"])
+                used4 = [x for x in st4 if d4["frames"][x[0]]["used"]]
+                w4 = stack_panels(used4, default_psf_fwhm_arcsec(f4[0]) / doc["stats"]["pixel_scale_arcsec"])
+        if w4:
+            stacks = [("W3 " + x[0],) + tuple(x[1:]) for x in stacks]
+            w4 = [("W4 " + x[0],) + tuple(x[1:]) for x in w4]
     vals = np.concatenate([s[2].ravel() for s in st] or [np.zeros(1)])
     vals = vals[np.isfinite(vals)]
     if vals.size:
@@ -382,7 +428,7 @@ def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
         sig = 1.0
     size = (2 * half + 1) * zoom
     head = 30
-    n_panels = len(st) + len(stacks)
+    n_panels = len(st) + len(stacks) + len(w4)
     ncol = min(max(n_panels, 1), max_cols)
     nrow = max(1, math.ceil(n_panels / max_cols))
     lines = []
@@ -439,8 +485,10 @@ def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
               None if d["frames"][k]["used"] else (255, 180, 0))
     for j, (label, img, diff, s_img, s_diff) in enumerate(stacks):
         panel(len(st) + j, label, img, diff, s_diff, (60, 220, 90) if j == 0 else (60, 160, 220), s_img, smooth=True)
-    if stacks:
-        r, c = divmod(len(st) + len(stacks) - 1, max_cols)
+    for j, (label, img, diff, s_img, s_diff) in enumerate(w4):
+        panel(len(st) + len(stacks) + j, label, img, diff, s_diff, W4_BORDERS[min(j, 1)], s_img, smooth=True)
+    if stacks or w4:
+        r, c = divmod(len(st) + len(stacks) + len(w4) - 1, max_cols)
         x0, y0 = c * (size + 4), head + r * (2 * size + 22) + 2 * size + 18
         if x0 + 6 * max(map(len, lines or [""])) > W:  # keep the text on the sheet
             x0 = max(0, W - 6 * max(map(len, lines)) - 2)

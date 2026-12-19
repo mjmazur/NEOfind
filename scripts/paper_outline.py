@@ -510,6 +510,8 @@ def outline(n: dict, journal: str, title: str) -> str:
         w(f"- Reviewer accuracy (blind tests): catalogued asteroids kept {kr:,}/{ko:,} ({_pct(kr, ko)}); decoys "
           f"discarded {dr}/{do} ({_pct(dr, do)}). Decoys are cleaner than real artefacts, so the latter is an "
           "upper bound." + (" By score: (figure: review)." if vh.get("review") else ""))
+    if vh.get("purity"):
+        w(f"- How many of the uncatalogued are real: {vh['purity']} (figure: purity)")
     w(f"- Uncatalogued objects: {n['new_objects']} (repeats merged); {n['odd']} more than 5σ from the main belt's "
       f"motion, {n['fast']} faster than 1 deg/day (figures: motion, gallery). Orbits: {n['orbits']['n']} fitted, "
       f"{n['orbits']['neo']} with P(NEO) > 0.5 [state the prior's effect]; where they were (figure: solar system).")
