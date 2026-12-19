@@ -1656,7 +1656,7 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
         if journal == "psj":
             L.append(r"\submitjournal{PSJ}")
     elif journal == "icarus":  # elsarticle: everything up to the keywords in the frontmatter
-        L += [r"\begin{document}", r"\linenumbers", r"\begin{frontmatter}"] + title_tex
+        L += [r"\begin{document}", r"\begin{frontmatter}"] + title_tex
     else:
         L += title_tex
     if journal == "mnras":
@@ -1674,7 +1674,7 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
         L += [abstract, r"\keywords{" + " --- ".join(r"\uat{" + a + "}{" + b.rstrip(")") + "}" for a, b in uat) + "}"]
     elif journal == "icarus":
         L += [abstract, r"\begin{keyword}" + "\n" + " \\sep ".join(J["keywords"]) + "\n" + r"\end{keyword}",
-              r"\end{frontmatter}"]
+              r"\end{frontmatter}", r"\linenumbers"]  # after it: lineno on elsarticle's title page overflows it
     else:
         L += [r"\maketitle", abstract]
     L.append("")
