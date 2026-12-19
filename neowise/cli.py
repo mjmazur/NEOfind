@@ -307,6 +307,7 @@ def cmd_comets(a):
     from . import cometness
     if a.fetch:
         cometness.fetch_comets(a.out)
+        cometness.fetch_classes(a.out)
     cometness.score(a.out, workers=a.workers)
     return 0
 
@@ -627,7 +628,7 @@ def main(argv=None) -> int:
                                       "Bayes factor (comet over asteroid orbits), extendedness, and the tracks the "
                                       "extended-source cut dropped (comet_scores.json)")
     q.add_argument("out", help="campaign directory")
-    q.add_argument("--fetch", action="store_true", help="fetch the comet orbits from JPL again (comet_prior.json)")
+    q.add_argument("--fetch", action="store_true", help="fetch the comet, NEO and distant-object orbits from JPL again (comet_prior.json, orbit_classes.json)")
     q.add_argument("--workers", type=int, default=8)
     q.set_defaults(func=cmd_comets)
 

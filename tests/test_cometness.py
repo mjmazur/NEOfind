@@ -61,3 +61,32 @@ def test_an_extended_track_on_a_comets_path_is_the_comet_dropped(tmp_path):
     assert r["comets_on_visits"] == 1 and r["comets_dropped_as_extended"] == 1
     assert r["dropped"][0]["comet"] == "C/2010 X1" and r["unmatched_tracks"] == 1
     assert r["unmatched_top"][0]["ra_deg"] == 50.0
+
+
+def test_classes_combine_with_their_base_rates():
+    rates = {"asteroid": 0.9, "neo": 0.05, "distant": 0.03, "comet": 0.02}
+    c = CM.classify({k: 0.0 for k in rates}, rates)  # the motion says nothing: the base rates
+    assert abs(c["comet_lbf"]) < 1e-12 and abs(c["p"]["comet"] - 0.02) < 1e-12 and c["class"] == "asteroid"
+    c = CM.classify({"asteroid": -3.0, "neo": 0.0, "distant": -3.0, "comet": -2.0}, rates)
+    assert c["class"] == "neo" and c["comet_lbf"] < 0  # unusual motion an NEO explains isn't a comet's
+
+
+def test_a_near_earth_mover_is_an_neo_not_a_comet():
+    rng = np.random.default_rng(4)
+    n = 3000
+    pri = dict(zip(("asteroid", "comet"), _priors()))
+    pri["neo"] = CM.QEIPrior(rng.uniform(0.8, 1.3, n), rng.uniform(0, 0.6, n), rng.uniform(0, 30, n))
+    pri["distant"] = CM.QEIPrior(rng.uniform(6, 30, n), rng.uniform(0, 0.5, n), rng.uniform(0, 30, n))
+    mjd = 55300.0 + np.r_[np.arange(7), 9 + np.arange(7)] * 0.066
+    th = math.sqrt(orbit.GM) * (mjd - mjd[0])
+    c, sn = math.cos(orbit.EPS), math.sin(orbit.EPS)
+    to_eq = np.array([[1, 0, 0], [0, c, -sn], [0, sn, c]])
+    observer = np.stack([np.cos(th), np.sin(th), 0 * th], -1) @ to_eq.T
+    r, inc, ang = 1.15, math.radians(10.0), math.radians(40.0)
+    v = math.sqrt(orbit.GM / r)
+    r_obj = r * np.array([math.cos(ang), math.sin(ang), 0.0]) @ to_eq.T
+    v_obj = v * np.array([-math.sin(ang) * math.cos(inc), math.cos(ang) * math.cos(inc), math.sin(inc)]) @ to_eq.T
+    rg = orbit.ranging(_synthetic(r_obj, v_obj, mjd, observer), n_rho=80, n_rhod=41)
+    ev = CM.class_evidence(rg, pri)
+    res = CM.classify(ev, {k: 0.25 for k in pri})
+    assert res["class"] == "neo" and res["comet_lbf"] < 0
