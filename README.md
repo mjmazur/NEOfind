@@ -1403,6 +1403,61 @@ and library versions; a node that's busy at the start is warned about.
 `--backend cupy` makes a GPU reference run on the campaign machine (only
 while the campaign is paused).
 
+## A chunk of the campaign on another machine (`neowise node`)
+
+A second machine, without a GPU, can search part of the campaign on its
+CPUs and send back a package of results (`neowise/node.py`). The main
+campaign *assigns* it a set of fields that nobody has started (by default
+off the ecliptic, beyond the near band, in the campaign's own random field
+order) and marks them `node:<name>`, so it never takes them itself. The node
+runs the ordinary campaign on just those fields, with the main campaign's
+search settings (it can't change them), and *packs* what it has searched:
+each visit's detections, blind review sheets and logs, the W3 FITS kept
+for an ADES report, and its database rows. The main campaign *merges* the
+pack: files under its `data/`, paths rewritten, visits and detections
+added (`visits.node` says where they were searched), the node's finished
+fields marked done, repeats regrouped. The database is backed up before
+each merge, a verdict already given is never touched, and merging the same
+pack twice is harmless. Packs are incremental: each holds the visits
+searched since the last one.
+
+```
+# main machine: 500 fields beyond the near band, as a file to copy to the node
+neowise node assign ~/neofind/campaign_w3w4 --name meteorwrong --fields 500 [--lat-min 10 --lat-max 90]
+
+# the node
+neowise node init ~/neofind/meteorwrong ASSIGNMENT.json    # again with a later assignment: adds its fields
+scripts/node_run.sh ~/neofind/meteorwrong                  # around the clock, CPU only (JOBS=2 by default)
+neowise node pack ~/neofind/meteorwrong                    # -> packs/<name>_<time>_<n>visits.tar.gz
+
+# main machine
+neowise node merge ~/neofind/campaign_w3w4 PACK.tar.gz
+neowise node release ~/neofind/campaign_w3w4 --name meteorwrong   # node retired: its unfinished fields back
+```
+
+**Windows.** The code needs Linux (process groups, `fcntl` locks), so on
+Windows it runs in WSL2, which is a real Ubuntu at close to native CPU
+speed and simpler than a virtual machine:
+
+1. In PowerShell as administrator: `wsl --install -d Ubuntu-24.04`, restart,
+   and create the Ubuntu user when asked.
+2. Optional, `C:\Users\<you>\.wslconfig`, then `wsl --shutdown`: WSL2 uses all
+   the cores but only half the memory by default; for example
+   `[wsl2]` / `memory=24GB` (each search needs a few GB).
+3. In Ubuntu: `curl -fsSL https://raw.githubusercontent.com/mjmazur/NEOfind/main/scripts/node_setup.sh | bash`
+   (`BRANCH=...` for a branch).
+4. Keep the node directory in Ubuntu's own file system (`~/neofind/...`), not
+   under `/mnt/c`, which is many times slower.
+5. Run `scripts/node_run.sh` inside `tmux` and leave the Ubuntu window open
+   (WSL can shut Ubuntu down once its last window closes), and set Windows
+   not to sleep.
+   After a restart (e.g. Windows Update) run it again: it resumes.
+6. Files to and from Windows: `\\wsl$\Ubuntu-24.04\home\<user>` in Explorer,
+   or `scp` from Ubuntu.
+
+How fast a node is: `scripts/bench_node.py` (above), or the node's own
+`neowise campaign status NODE_DIR` after a few visits.
+
 ## Origin
 
 `neosim` reuses and adapts code from `~/source/Projects/MeteorSimulator`

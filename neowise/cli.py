@@ -199,6 +199,13 @@ def cmd_campaign(a):
                    w4_min=a.w4_min, keep_fits=a.keep_fits, lat_max=a.lat_max, wide_share=a.wide_share,
                    fetchers=a.fetchers, prefetch=a.prefetch, source=a.source)
     camp = C.Campaign(a.output, s, log=_log)
+    from . import node as N
+    if N.node_info(camp.db):  # a node: only the fields assigned to it, with the main campaign's search settings
+        N.node_settings(camp.db, camp.s, log=camp.log)
+        if a.action == "add-fields":
+            raise SystemExit("a node's fields come from its assignments (neowise node init)")
+        camp.run(max_visits=a.max_visits)
+        return 0
     if a.fields:
         fields = []
         for line in Path(a.fields).read_text().splitlines():
@@ -293,6 +300,21 @@ def cmd_orbit_prior(a):
 def cmd_orbit_check(a):
     from . import orbit
     orbit.check_known(a.out, log=print)
+    return 0
+
+
+def cmd_node(a):
+    from . import node as N
+    if a.action == "assign":
+        N.assign(a.dir, a.name, a.fields, lat_min=a.lat_min, lat_max=a.lat_max, path=a.output)
+    elif a.action == "release":
+        N.release(a.dir, a.name)
+    elif a.action == "init":
+        N.init(a.dir, a.file)
+    elif a.action == "pack":
+        N.pack(a.dir, a.output, everything=a.all, fits=a.fits)
+    elif a.action == "merge":
+        N.merge(a.dir, a.file)
     return 0
 
 
@@ -592,6 +614,26 @@ def main(argv=None) -> int:
                                            "catalogued orbits, and the thermal model's calibration")
     q.add_argument("out", help="campaign directory")
     q.set_defaults(func=cmd_orbit_check)
+
+    q = sub.add_parser("node", help="a chunk of the campaign searched on another machine: assign fields to it, "
+                                    "set it up, pack its results, merge them back (neowise/node.py)")
+    q.add_argument("action", choices=("assign", "init", "pack", "merge", "release"),
+                   help="assign (main): fields for a node, as a file to copy to it; init (node): a node campaign "
+                        "from that file; pack (node): what it searched since the last pack, as a .tar.gz; "
+                        "merge (main): a pack into the campaign; release (main): a node's unfinished fields "
+                        "back to the queue")
+    q.add_argument("dir", help="the main campaign's directory (assign, merge, release) or the node's (init, pack)")
+    q.add_argument("file", nargs="?", help="init: the assignment file; merge: the pack")
+    q.add_argument("--name", help="assign, release: the node's name (e.g. meteorwrong)")
+    q.add_argument("--fields", type=int, default=500, help="assign: how many fields (default 500)")
+    q.add_argument("--lat-min", type=float, default=None,
+                   help="assign: fields beyond this |ecliptic latitude|, deg (default: the campaign's near band)")
+    q.add_argument("--lat-max", type=float, default=90.0, help="assign: ... up to this one (default 90)")
+    q.add_argument("-o", "--output", help="assign: the assignment file; pack: the pack (default: in nodes/ or packs/)")
+    q.add_argument("--all", action="store_true", help="pack: every searched visit, not only those since the last pack")
+    q.add_argument("--no-fits", dest="fits", action="store_false",
+                   help="pack: without the W3 FITS kept for an ADES report (much smaller)")
+    q.set_defaults(func=cmd_node)
 
     q = sub.add_parser("link", help="link detections of one uncatalogued object months apart (links.json); "
                                     "--validate: the same on catalogued asteroids")
