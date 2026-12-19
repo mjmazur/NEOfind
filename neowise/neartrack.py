@@ -144,11 +144,20 @@ def stars(d: dict, query=_allwise) -> list:
 
 class NearTrack:
     """``info(d, known, exclude)`` for the review page, with the AllWISE
-    lookups cached in ``OUT/near_track.json`` (keyed by the track)."""
+    lookups cached in ``OUT/near_track.json`` (keyed by the track).
 
-    def __init__(self, out, query=_allwise):
+    ``background``: a lookup not in the cache is started in a background
+    thread and ``info`` answers at once with ``stars_pending`` (IRSA's TAP
+    can take a minute or more, and a request held that long blocks the
+    browser's few connections to the review page); asked again, it gives
+    the stars once the lookup is done."""
+
+    def __init__(self, out, query=_allwise, background=False):
         self.path = Path(out) / CACHE
         self.query = query
+        self.background = background
+        self._pending, self._errors = set(), {}
+        self._pool = None
         try:
             self.cache = json.loads(self.path.read_text())
         except (OSError, ValueError):
@@ -160,16 +169,35 @@ class NearTrack:
         return ";".join(f"{f['ra_deg']:.4f},{f['dec_deg']:.4f}" for f in on)
 
     def stars(self, d: dict):
-        """(stars, error): the cached lookup, or a new one."""
+        """(stars, error): the cached lookup, or a new one (in the background:
+        (None, "pending") while it runs, then its error once if it failed)."""
         k = self.key(d)
         with _lock:
             if k in self.cache:
                 return self.cache[k], None
+            if self.background:
+                if k in self._errors:
+                    return None, self._errors.pop(k)
+                if k not in self._pending:
+                    if self._pool is None:
+                        from concurrent.futures import ThreadPoolExecutor
+                        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="allwise")
+                    self._pending.add(k)
+                    self._pool.submit(self._look_up, k, d)
+                return None, "pending"
+        return self._look_up(k, d)
+
+    def _look_up(self, k: str, d: dict):
         try:
             s = stars(d, self.query)
         except Exception as e:  # no network, or IRSA busy: asked again next time
+            with _lock:
+                self._pending.discard(k)
+                if self.background:
+                    self._errors[k] = f"{type(e).__name__}"
             return None, f"{type(e).__name__}"
         with _lock:
+            self._pending.discard(k)
             self.cache[k] = s
             tmp = self.path.with_name(self.path.name + f".{threading.get_ident()}.part")
             tmp.write_text(json.dumps(self.cache))
@@ -180,5 +208,7 @@ class NearTrack:
         s, err = self.stars(d)
         w4 = d.get("w4_phot") or {}
         snr = w4["flux"] / w4["flux_err"] if _ok(w4.get("flux")) and w4.get("flux_err") else None
-        return {"frames": frames(d), "w4_snr": None if snr is None else round(snr, 1), "crossing": crossings(d, known, exclude), "stars": s, "stars_error": err,
+        pending = err == "pending"
+        return {"frames": frames(d), "w4_snr": None if snr is None else round(snr, 1), "crossing": crossings(d, known, exclude), "stars": s,
+                "stars_error": None if pending else err, "stars_pending": pending,
                 "cross_arcsec": CROSS_ARCSEC, "star_arcsec": STAR_ARCSEC}

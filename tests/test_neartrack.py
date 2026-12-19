@@ -75,6 +75,25 @@ def test_the_lookup_is_cached_and_a_failure_is_not(tmp_path):
     assert json.loads((tmp_path / N.CACHE).read_text())
 
 
+def test_a_slow_lookup_runs_in_the_background(tmp_path):
+    import threading
+    go, calls = threading.Event(), []
+
+    def query(ra, dec, radius):
+        calls.append(1)
+        go.wait(5)
+        return []
+
+    nt = N.NearTrack(tmp_path, query, background=True)
+    t = nt.info(_track(), {})  # answers at once, the lookup still running
+    assert t["stars"] is None and t["stars_pending"] and t["stars_error"] is None and len(t["frames"]) == 4
+    assert nt.info(_track(), {})["stars_pending"]  # asked again while it runs: not looked up twice
+    go.set()
+    nt._pool.shutdown(wait=True)
+    t = nt.info(_track(), {})
+    assert t["stars"] == [] and not t["stars_pending"] and len(calls) == 1
+
+
 def test_review_page_track_for_a_detection_and_a_decoy(tmp_path, monkeypatch):
     monkeypatch.setattr(N, "_allwise", lambda ra, dec, r: [])
     rv, v, ids = _camp(tmp_path)

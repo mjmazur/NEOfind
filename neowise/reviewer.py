@@ -379,7 +379,7 @@ class Reviewer:
         when negative): ``neartrack.NearTrack.info``."""
         from . import neartrack
         if self._near is None:
-            self._near = neartrack.NearTrack(self.out)
+            self._near = neartrack.NearTrack(self.out, background=True)
         if cid < 0:
             d, vdir, exclude = self.game.track(-cid)
         else:
@@ -1548,7 +1548,9 @@ function getTrack(c){
  if(trackCache.size>SHEET_KEEP*2) trackCache.delete(trackCache.keys().next().value);
  return trackCache.get(c.id)}
 function showTrack(c){
- getTrack(c).then(t=>{const el=$("#track"); if(el&&items[sel]===c) el.innerHTML=trackHtml(t)});
+ getTrack(c).then(t=>{const el=$("#track"); if(el&&items[sel]===c) el.innerHTML=trackHtml(t);
+  // the AllWISE lookup runs on the server in the background: asked again while this one is on screen
+  if(t&&t.stars_pending){trackCache.delete(c.id); setTimeout(()=>{if(items[sel]===c) showTrack(c)},5000)}});
  if(items.length) [1,2,-1].map(d=>items[(sel+d+items.length)%items.length]).filter(Boolean).forEach(getTrack)}
 const median=a=>{const s=[...a].sort((x,y)=>x-y), n=s.length; return n?(n%2?s[(n-1)/2]:(s[n/2-1]+s[n/2])/2):null};
 function stripSvg(fs,key,col){
@@ -1597,7 +1599,7 @@ function trackHtml(t){
  } else h+=`<div class="note">No per-frame photometry for this detection.</div>`;
  const cr=(t.crossing||[]).map(x=>`<span class="warn">${esc(x.name)}</span> crosses it in frame ${x.frame} (${x.sep}″${x.v!=null?", V "+x.v.toFixed(1):""})`);
  const st=t.stars==null?[]:t.stars.map(x=>`${esc(x.name)} ${x.sep}″ off in frame ${x.frame} (W3 ${x.w3!=null?x.w3.toFixed(1):"–"}${x.w3snr!=null&&x.w3snr<5?" lim":""}, W4 ${x.w4!=null?x.w4.toFixed(1):"–"}${x.w4snr!=null&&x.w4snr<5?" lim":""})`);
- const stTxt=t.stars==null?`AllWISE not looked up${t.stars_error?" ("+esc(t.stars_error)+"; tried again next time)":""}`:
+ const stTxt=t.stars_pending?"AllWISE: looking up…":t.stars==null?`AllWISE not looked up${t.stars_error?" ("+esc(t.stars_error)+"; tried again next time)":""}`:
   (st.length?st.join("; "):`no AllWISE source detected in W3 or W4 within ${t.star_arcsec}″`);
  h+=`<div class="near"><b>Near the track:</b> ${cr.length?cr.join("; "):`no other catalogued asteroid within ${t.cross_arcsec}″ in any frame`} · ${stTxt}.</div>`;
  return h}
