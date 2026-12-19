@@ -4,7 +4,9 @@
     python scripts/paper_outline.py OUT                       # -> OUT/paper/outline_jrasc.md and
                                                               #    OUT/paper/overleaf/main.tex + media/
     python scripts/paper_outline.py OUT --journal mnras       # Monthly Notices of the RAS
-    python scripts/paper_outline.py OUT --journal aastex      # AAS journals: PSJ, AJ, PASP
+    python scripts/paper_outline.py OUT --journal aastex      # AAS journals: AJ, PASP (AASTeX 6.31)
+    python scripts/paper_outline.py OUT --journal psj         # the Planetary Science Journal (AASTeX 7)
+    python scripts/paper_outline.py OUT --journal icarus      # Icarus (Elsevier's elsarticle)
     python scripts/paper_outline.py OUT -o outline.md --title "..."
 
 Every number comes from the campaign as it stands (the same numbers as the
@@ -16,9 +18,11 @@ quoted as measured then. Nothing is sent anywhere.
 Journals (``--journal``): ``jrasc``, the Journal of the Royal Astronomical
 Society of Canada (the default); ``mnras``, Monthly Notices of the Royal
 Astronomical Society; or ``aastex``, the AAS journals' AASTeX class (the
-Planetary Science Journal, the Astronomical Journal, and PASP, which
-uses it too). Their notes are pointers only: check the current
-author guidelines before submitting.
+Astronomical Journal and PASP); ``psj``, the Planetary Science Journal
+in AASTeX 7 (``aastex701.cls``, kept in ``scripts/tex``, is copied next
+to main.tex); or ``icarus``, Icarus in Elsevier's ``elsarticle`` class,
+with its highlights in highlights.txt. Their notes are pointers only:
+check the current author guidelines before submitting.
 """
 
 import argparse
@@ -83,6 +87,76 @@ JOURNALS = {
         "keywords": ["Asteroids (72)", "Near-Earth objects (1092)", "Infrared astronomy (786)",
                      "Sky surveys (1464)", "Astronomy data analysis (1858)"],
     },
+}
+
+JOURNALS["psj"] = {
+    "name": "The Planetary Science Journal (PSJ)",
+    "notes": [
+        "Written with AASTeX 7.0.1 (aastex701.cls, sent with main.tex): line numbers on (required for "
+        "submission and revision), and longbib (reference titles, required by PSJ).",
+        "Dual anonymous review: the editorial office removes the authors, affiliations and acknowledgements for "
+        "the reviewers; cite our own earlier work in the third person (\"Mazur et al. (2018) found\", not "
+        "\"we found\").",
+        "Abstract at most 250 words; at most six keywords (UAT concepts with their numbers), in alphabetical order; "
+        "UAT concepts are also asked for at submission.",
+        "Every reference needs its title (ADS's \"Icarus\" export has them). Data behind figures and tables in a "
+        "repository (e.g. Zenodo), cited with a DOI; software in \\software, facilities in \\facilities.",
+        "Fully open access; 2026 charges: $69.51 per 350 words of text and $61.40 per figure or table (no "
+        "discount for Western authors found).",
+    ],
+    "keywords": ["Asteroids (72)", "Astronomy data analysis (1858)", "Infrared astronomy (786)",
+                 "Near-Earth objects (1092)", "Sky surveys (1464)"],
+}
+JOURNALS["icarus"] = {
+    "name": "Icarus",
+    "notes": [
+        "Written with Elsevier's elsarticle class (preprint, review: double spaced, 12 pt, line numbers) and "
+        "author-year references, e.g. (Wright et al., 2010). Check the current Icarus Guide for Authors (its "
+        "page could not be read when this was made).",
+        "Highlights: 3-5 bullet points of at most 85 characters each, in a separate file (highlights.txt, "
+        "made with main.tex).",
+        "Keywords from the Icarus keyword list (the ones suggested here need checking against it).",
+        "References with titles, the full author list and page ranges (check each on ADS).",
+        "Elsevier's declarations: competing interests, CRediT author contributions, and the use of generative AI "
+        "in the writing (placeholders at the end of the paper). A data availability statement.",
+        "Hybrid journal: open access optional. Western Libraries covers open access charges in Elsevier's hybrid "
+        "journals; confirm with the library that this includes Icarus before choosing open access.",
+    ],
+    "keywords": ["Asteroids", "Near-Earth objects", "Infrared observations", "Image processing"],
+}
+
+# The titles of the references, for the journals that print them (PSJ, Icarus)
+REF_TITLES = {
+    "berthier2006": "SkyBoT, a new VO service to identify Solar System objects",
+    "cutri2012": "Explanatory Supplement to the WISE All-Sky Data Release Products",
+    "gaia2023": "Gaia Data Release 3. Summary of the content and survey properties",
+    "grav2011": "The Pan-STARRS Synthetic Solar System Model: a tool for testing and efficiency determination of "
+                "the Moving Object Processing System",
+    "heinze2015": "Digital tracking observations can discover asteroids ten times fainter than conventional "
+                  "searches",
+    "keys2019": "The digest2 NEO classification code",
+    "mazur2018": "Reprocessing WISE Space Telescope imagery with a matched-filter moving-object software pipeline",
+    "mainzer2011": "Preliminary results from NEOWISE: an enhancement to the Wide-field Infrared Survey Explorer for "
+                   "Solar System science",
+    "shao2014": "Finding very small near-Earth asteroids using synthetic tracking",
+    "wright2010": "The Wide-field Infrared Survey Explorer (WISE): mission description and initial on-orbit "
+                  "performance",
+}
+
+# The references in Icarus's form (authors. year. title. journal volume, page); check each on ADS (full author
+# lists and page ranges) before submitting
+ICARUS_REFS = {
+    "berthier2006": "Berthier, J., Vachier, F., Thuillot, W., et al., 2006. {t}. In: Astronomical Data Analysis "
+                    "Software and Systems XV. ASP Conf. Ser. 351, 367.",
+    "cutri2012": "Cutri, R.M., et al., 2012. {t}. IPAC/Caltech, Pasadena.",
+    "gaia2023": "Gaia Collaboration, Vallenari, A., et al., 2023. {t}. Astron. Astrophys. 674, A1.",
+    "grav2011": "Grav, T., Jedicke, R., Denneau, L., et al., 2011. {t}. Publ. Astron. Soc. Pac. 123, 423.",
+    "heinze2015": "Heinze, A.N., Metchev, S., Trollo, J., 2015. {t}. Astron. J. 150, 125.",
+    "keys2019": "Keys, S., Vere\\v{{s}}, P., Payne, M.J., et al., 2019. {t}. Publ. Astron. Soc. Pac. 131, 064501.",
+    "mazur2018": "Mazur, M.J., Hildebrand, A.R., Gural, P.S., 2018. {t}. Lunar Planet. Sci. XLIX, Abstract 2242.",
+    "mainzer2011": "Mainzer, A., et al., 2011. {t}. Astrophys. J. 731, 53.",
+    "shao2014": "Shao, M., Nemati, B., Zhai, C., et al., 2014. {t}. Astrophys. J. 782, 1.",
+    "wright2010": "Wright, E.L., et al., 2010. {t}. Astron. J. 140, 1868.",
 }
 
 # The astrometry check (README "Astrometry checked against JPL Horizons", 16 Nov 2026)
@@ -888,6 +962,22 @@ def _author_tex(journal: str) -> str:
             if a.get("email"):
                 out.append(r"\email{" + a["email"] + "}")
         return "\n".join(out)
+    if journal == "psj":  # AASTeX 7: every author needs an \email; the corresponding author's is shown
+        out = [r"\correspondingauthor{" + _tex_name(first["name"]) + "}"] if first.get("email") else []
+        for a in AUTHORS:
+            out.append(r"\author{" + _tex_name(a["name"]) + "}")
+            out.append(r"\affiliation{" + tex_escape(a["affil"]) + "}")
+            out.append(r"\email" + ("[show]" if a is first else "") + "{" + (a.get("email") or "[email]") + "}")
+        return "\n".join(out)
+    if journal == "icarus":  # elsarticle: \author[affiliation], \cortext and \ead for the corresponding author
+        out = []
+        for a in AUTHORS:
+            out.append(r"\author[" + str(affs.index(a["affil"]) + 1) + "]{" + _tex_name(a["name"]) +
+                       (r"\corref{cor1}" if a is first and a.get("email") else "") + "}")
+            if a is first and a.get("email"):
+                out += [r"\ead{" + a["email"] + "}", r"\cortext[cor1]{Corresponding author}"]
+        out += [r"\address[" + str(k) + "]{" + tex_escape(f) + "}" for k, f in enumerate(affs, 1)]
+        return "\n".join(out)
     return (r"\author{" + r" \and ".join(_tex_name(a["name"]) for a in AUTHORS) + r"\\ \relax "
             + "; ".join(tex_escape(f) for f in affs)
             + (r"\\ \relax E-mail: " + first["email"] if first.get("email") else "") + "}")
@@ -1299,6 +1389,57 @@ Asteroid & WISE image & MPC first & years before & $3\sigma$ ($''$) \\
 
 
 NEO_LIST_MAX = 70  # rows of the side-by-side table in the paper (the report lists them all)
+NEO_LIST_PAGE = 40  # rows of it in one float: the rest in a "continued" float (70 don't fit a page)
+
+
+TABLE_PAGE_ROWS = {"icarus": 25}  # rows of a table in one float (Icarus's review style is 12 pt); else 40
+
+
+def split_tables(tex: str, rows: int) -> str:
+    """Each table with more than ``rows`` rows as one float of ``rows`` and
+    "continued" floats for the rest (a float taller than the page runs off
+    it). The header is the tabular up to its second \\hline; a row, a line
+    ending in \\\\."""
+    import re
+    out = []
+    for block in re.split(r"(?<=\\end\{table\*\}\n)|(?<=\\end\{table\}\n)", tex):
+        lines = block.split("\n")
+        hl = [i for i, x in enumerate(lines) if x.strip() == r"\hline"]
+        if len(hl) < 3 or not any(r"\begin{tabular" in x for x in lines) or r"\scriptsize" in block:
+            # (the NEO list is set small and split already: ``_neo_tables``)
+            out.append(block)
+            continue
+        body = lines[hl[1] + 1:hl[-1]]
+        if len(body) <= rows or not all(x.rstrip().endswith("\\\\") for x in body):
+            out.append(block)
+            continue
+        env = "table*" if r"\begin{table*}" in block else "table"
+        start = next(i for i, x in enumerate(lines) if r"\begin{tabular" in x)
+        pre = [x for x in lines[:start] if x.startswith(("\\scriptsize", "\\footnotesize", "\\small"))]
+        head, tail = lines[start:hl[1] + 1], lines[hl[-1]:]
+        label = re.search(r"\\label\{([^}]*)\}", block)
+        out.append("\n".join(lines[:hl[1] + 1] + body[:rows] + tail))
+        if not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        for k in range(rows, len(body), rows):
+            cont = (r"{\small Table~\ref{" + label.group(1) + r"} (continued)}\\[4pt]") if label else ""
+            out.append("\n".join([rf"\begin{{{env}}}", r"\centering", cont] + pre + head + body[k:k + rows] + tail)
+                       + ("" if tail[-1] == "" else "\n"))
+    return "".join(out)
+
+
+def _neo_rows(lines) -> str:
+    """The NEO list's tabular (its header and ``lines``)."""
+    return (r"""\scriptsize
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}rlrrrrrrrrrrl}
+\hline
+\# & verdict & image (UTC) & RA ($^\circ$) & Dec ($^\circ$) & W3 & rate ($^\circ$\,d$^{-1}$) & arc (h) & score &
+D2 & P(NEO) & flat & flagged by \\
+\hline
+""" + "\n".join(lines) + r"""
+\hline
+\end{tabular*}
+""")
 
 
 def _neo_tables(n: dict) -> list:
@@ -1357,10 +1498,10 @@ Uncatalogued & scored & D2 flags & with P(NEO) & both & D2 only & P(NEO) only & 
 
         def f(v, fmt):
             return "--" if v is None else format(v, fmt)
-        body = "\n".join(
+        lines = [
             f"{x['id']} & {x['verdict']} & {_mjd_date(x['t_ref'])} & {x['ra']:.4f} & {x['dec']:+.4f} & "
             f"{f(x['mag'], '.2f')} & {x['rate']:.3f} & {f(x.get('arc_h'), '.1f')} & {x['score']:.1f} & "
-            f"{x['d2']:.0f} & {f(x['p_neo'], '.3f')} & {f(x['p_neo_flat'], '.3f')} & {x['by']} \\\\" for x in shown)
+            f"{x['d2']:.0f} & {f(x['p_neo'], '.3f')} & {f(x['p_neo_flat'], '.3f')} & {x['by']} \\\\" for x in shown]
         more = len(c["flagged"]) - len(shown)
         t.append(r"""\begin{table*}
 \centering
@@ -1371,16 +1512,13 @@ population prior and with a flat one; arc: first to last frame.""" +
                  (f" Not shown: {more} flagged by digest2 that have no orbit fit (listed in the campaign report)."
                   if more else "") + r"""}
 \label{tab:neolist}
-\scriptsize
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}rlrrrrrrrrrrl}
-\hline
-\# & verdict & image (UTC) & RA ($^\circ$) & Dec ($^\circ$) & W3 & rate ($^\circ$\,d$^{-1}$) & arc (h) & score &
-D2 & P(NEO) & flat & flagged by \\
-\hline
-""" + body + r"""
-\hline
-\end{tabular*}
-\end{table*}
+""" + _neo_rows(lines[:NEO_LIST_PAGE]) + r"""\end{table*}
+""")
+        for k in range(NEO_LIST_PAGE, len(lines), NEO_LIST_PAGE):  # a page holds about this many rows
+            t.append(r"""\begin{table*}
+\centering
+{\small Table~\ref{tab:neolist} (continued)}\\[4pt]
+""" + _neo_rows(lines[k:k + NEO_LIST_PAGE]) + r"""\end{table*}
 """)
     return t
 
@@ -1417,6 +1555,22 @@ def _years(r) -> float:
     return (first - (datetime(1858, 11, 17) + timedelta(days=float(r["mjd"])))).days / 365.25
 
 
+HIGHLIGHT_MAX = 85  # Icarus: characters per highlight, spaces included
+
+
+def highlights(n: dict) -> list:
+    """Icarus's 3-5 highlights from the campaign's numbers; each at most
+    ``HIGHLIGHT_MAX`` characters (a longer one is reported, not cut)."""
+    comp = n["data"]["completeness"]
+    h = [f"A GPU shift-and-stack search of {n['visits']:,} WISE 12 and 22 µm visits from 2010",
+         f"It recovers {_pct(comp['found_bright'], comp['n_bright'])} of catalogued asteroids with stacked "
+         f"S/N above {comp['snr_floor']:g}",
+         f"{n['new_objects']:,} confirmed or likely detections have no catalogued counterpart",
+         f"{n['pre']['candidates']:,} detections precede the earliest MPC observation of their asteroid",
+         "Detections reviewed blind to the catalogue match, with decoys to measure accuracy"]
+    return h
+
+
 def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=print) -> Path:
     """``directory``/main.tex and its figures in ``directory``/media."""
     directory = Path(directory)
@@ -1443,6 +1597,34 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
 \usetikzlibrary{positioning}
 """
         author = _author_tex("aastex")
+    elif journal == "psj":
+        head = r"""\documentclass[twocolumn,linenumbers,longbib]{aastex701}
+\extrafloats{100}
+\maxdeadcycles=1000
+\usepackage{textcomp}
+\usepackage{amssymb}
+\usepackage{tikz}
+\usetikzlibrary{positioning}
+"""
+        author = _author_tex("psj")
+    elif journal == "icarus":
+        head = r"""\documentclass[preprint,review,12pt,authoryear]{elsarticle}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{textcomp}
+\usepackage{graphicx}
+\usepackage{amssymb}
+\usepackage{lineno}
+\usepackage{tikz}
+\usetikzlibrary{positioning}
+\setcitestyle{aysep={,}}
+\journal{Icarus}
+\usepackage{etoolbox}
+% the review style double-spaces everything: tables single-spaced and small, so that the long ones fit a page
+\AtBeginEnvironment{table}{\def\baselinestretch{1}\small}
+\AtBeginEnvironment{table*}{\def\baselinestretch{1}\small}
+"""
+        author = _author_tex("icarus")
     else:
         head = r"""\documentclass[11pt,a4paper]{article}
 \usepackage[T1]{fontenc}
@@ -1466,13 +1648,18 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
     short = "Asteroids in archival WISE images"
     title_tex = [(r"\title[" + short + "]{" if journal == "mnras" else r"\title{") +
                  _tex_unicode(tex_escape(title)) + "}", author]
-    if journal == "aastex":  # AASTeX: the title and authors after \begin{document}
+    aas = journal in ("aastex", "psj")
+    if aas:  # AASTeX: the title and authors after \begin{document}
         L += [r"\shorttitle{" + short + "}", r"\shortauthors{" + _short_authors() + "}", r"\begin{document}"] + title_tex
+        if journal == "psj":
+            L.append(r"\submitjournal{PSJ}")
+    elif journal == "icarus":  # elsarticle: everything up to the keywords in the frontmatter
+        L += [r"\begin{document}", r"\linenumbers", r"\begin{frontmatter}"] + title_tex
     else:
         L += title_tex
     if journal == "mnras":
         L.append(r"\date{Accepted XXX. Received YYY; in original form ZZZ}" + "\n" + r"\pubyear{" + f"{date.today():%Y}" + "}")
-    if journal != "aastex":
+    if not aas and journal != "icarus":
         L.append(r"\begin{document}")
     abstract = r"\begin{abstract}" + "\n" + _body(B.get("Abstract (draft, ~200 words)", [])) + r"\end{abstract}"
     if journal == "mnras":
@@ -1480,6 +1667,12 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
               r"\begin{keywords}" + "\n" + ", ".join(J["keywords"]) + "\n" + r"\end{keywords}"]
     elif journal == "aastex":  # no \maketitle: AASTeX sets the title with the abstract
         L += [abstract, r"\keywords{" + " --- ".join(J["keywords"]) + "}"]
+    elif journal == "psj":
+        uat = [k.rsplit(" (", 1) for k in J["keywords"]]
+        L += [abstract, r"\keywords{" + " --- ".join(r"\uat{" + a + "}{" + b.rstrip(")") + "}" for a, b in uat) + "}"]
+    elif journal == "icarus":
+        L += [abstract, r"\begin{keyword}" + "\n" + " \\sep ".join(J["keywords"]) + "\n" + r"\end{keyword}",
+              r"\end{frontmatter}"]
     else:
         L += [r"\maketitle", abstract]
     L.append("")
@@ -1494,7 +1687,7 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
         body = _body(lines)
         L.append(body)
         if h.startswith("4 "):
-            L.append(_tables(n))
+            L.append(split_tables(_tables(n), TABLE_PAGE_ROWS.get(journal, 40)))
         cited = [m for m in re.findall(r"\\ref\{fig:([^}]*)\}", body) if m not in placed]
         if h.startswith("4 "):
             cited += [f[0] for f in FIGURES if f[0] not in cited and f[0] not in placed and
@@ -1518,18 +1711,39 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
                                                           if _note(x)])
             L.append(rf"\begin{{{env}}}" + "\n" + r"\centering" + "\n" + inner + "\n" + r"\caption{" +
                      tex_inline(cap) + "}" + "\n" + r"\label{" + fig[1] + "}\n" + rf"\end{{{env}}}" + "\n")
-    L.append(r"\section*{Acknowledgements}")
-    L.append(_body(B.get("Acknowledgements (required wording to check)", [])))
+    ack = _body(B.get("Acknowledgements (required wording to check)", []))
+    if journal == "psj":  # the environment AASTeX 7 hides for the anonymous review copy
+        L.append(r"\begin{acknowledgments}" + "\n" + ack + r"\end{acknowledgments}")
+    else:
+        L += [r"\section*{Acknowledgements}", ack]
     L.append(r"\section*{Data availability}")
     L.append("[Where the code (repository and version) and the derived data (detections, astrometry, orbits) can be "
              "found; the WISE images are public at the NASA/IPAC Infrared Science Archive.]\n")
-    if journal == "aastex":
+    if journal == "icarus":
+        L += [r"\section*{Declaration of competing interest}",
+              "[The authors declare that they have no known competing financial interests or personal relationships "
+              "that could have appeared to influence the work reported in this paper.]\n",
+              r"\section*{CRediT authorship contribution statement}",
+              "[Each author's roles, e.g. " + _tex_name(AUTHORS[0]["name"]) + ": Conceptualization, Methodology, "
+              "Software, Investigation, Writing -- original draft.]\n",
+              r"\section*{Declaration of generative AI and AI-assisted technologies in the writing process}",
+              "[During the preparation of this work the author(s) used [tool] in order to [reason]. After using this "
+              "tool, the author(s) reviewed and edited the content as needed and take(s) full responsibility for the "
+              "content of the publication. Check the wording in the current Guide for Authors.]\n"]
+    if aas:
         L.append(r"\facilities{WISE, IRSA}" + "\n\n" +
                  r"\software{Astropy, NumPy, SciPy, CuPy, Numba, Matplotlib}" + "\n")
     L.append(r"\begin{thebibliography}{99}")
     for key, cite, entry in REFERENCES:
         authors, year = cite.rsplit(" ", 1)
-        L.append(r"\bibitem[" + tex_escape(authors) + "(" + year + ")]{" + key + "} " + tex_escape(entry))
+        if journal == "icarus":
+            item = ICARUS_REFS[key].format(t=tex_escape(REF_TITLES[key]))
+        elif journal == "psj":  # the title after the year (longbib)
+            item = tex_escape(entry.replace(f"{year}, ", f"{year}, {REF_TITLES[key]}, ", 1))
+        else:
+            item = tex_escape(entry)
+        L.append(r"\bibitem[" + ("{" if journal == "icarus" else "") + tex_escape(authors) + "(" + year + ")" +
+                 ("}" if journal == "icarus" else "") + "]{" + key + "} " + _tex_unicode(item))
     L.append(r"\end{thebibliography}")
     L.append("")
     L.append(r"\appendix")
@@ -1551,6 +1765,15 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
     path.write_text(text)
     if path.name == "main.tex":
         stamp.write_text(hashlib.sha256(text.encode()).hexdigest())
+    if journal == "psj":  # AASTeX 7.0.1 is not in every TeX installation yet: sent with the paper
+        import shutil
+        shutil.copy(Path(__file__).resolve().parent / "tex" / "aastex701.cls", directory / "aastex701.cls")
+    if journal == "icarus":  # Elsevier wants the highlights as a separate file
+        hs = highlights(n)
+        for x in hs:
+            if len(x) > HIGHLIGHT_MAX:
+                log(f"highlight longer than {HIGHLIGHT_MAX} characters ({len(x)}): {x}")
+        (directory / "highlights.txt").write_text("".join(f"- {x}\n" for x in hs))
     return path
 
 
@@ -1561,7 +1784,7 @@ def main(argv=None):
     ap.add_argument("--title", default=TITLE)
     ap.add_argument("-o", "--output", help="Markdown file (default OUT/paper/outline_<journal>.md); - for stdout")
     ap.add_argument("--overleaf", help="directory for the LaTeX version, main.tex with its figures in media/ "
-                                       "(default OUT/paper/overleaf)")
+                                       "(default OUT/paper/overleaf, or overleaf_<journal> for any but jrasc)")
     ap.add_argument("--no-tex", action="store_true", help="the Markdown outline only")
     ap.add_argument("--reviewed-only", action="store_true",
                     help="figures of the reviewed detections only (default: every catalogued one too)")
@@ -1580,7 +1803,7 @@ def main(argv=None):
         print(f"outline: {path}")
     if not a.no_tex:
         tex = write_tex(n, a.journal, a.title, text, Path(a.overleaf) if a.overleaf else
-                        out / "paper" / "overleaf")
+                        out / "paper" / ("overleaf" if a.journal == "jrasc" else f"overleaf_{a.journal}"))
         print(f"LaTeX: {tex} (figures in {tex.parent / 'media'})")
 
 

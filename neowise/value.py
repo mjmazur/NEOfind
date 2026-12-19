@@ -596,7 +596,9 @@ def sizes(out, db, visits: dict, include_likely=True) -> dict:
                 Ds.append(diameter_km(f, rr, dd, _phase(rr, dd)))
             if None in Ds:
                 continue
-            new.append([round(Ds[1], 3), round(Ds[0], 3), round(Ds[2], 3), sm["r_helio"][2], sm["r_helio"][1],
+            # the range: the smallest and largest of the three (the phase angle changes with the distance too,
+            # so the diameter at the 16th percentile of distance is not always the smaller one)
+            new.append([round(Ds[1], 3), round(min(Ds), 3), round(max(Ds), 3), sm["r_helio"][2], sm["r_helio"][1],
                         sm["r_helio"][3], r["id"], use])
     both = [(c[0], c[2]) for c in cat if c[2]]
     ratio = np.array([a / b for a, b in both]) if both else np.array([])
