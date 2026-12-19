@@ -104,3 +104,28 @@ def test_a_pack_with_a_field_not_assigned_is_refused(tmp_path):
     p = N.pack(node, log=lambda *x: None)
     with pytest.raises(SystemExit):
         N.merge(out, p, log=lambda *x: None)
+
+
+def test_a_node_says_how_far_it_has_got(tmp_path):
+    out, db = _main(tmp_path)
+    a = N.assign(out, "meteorwrong", 4, log=lambda *x: None)
+    node = tmp_path / "node"
+    N.init(node, a, log=lambda *x: None)
+    ndb = C.connect(node)
+    ids = [r[0] for r in ndb.execute("SELECT id FROM fields ORDER BY id")]
+    p = N.progress(node)
+    assert p["fraction_done"] == 0.0 and p["visits_total_est"] is None and p["fields_not_started"] == 4
+    assert "0.0%" in N.progress_line(p)
+    now = __import__("time").time()
+    with ndb:  # two fields listed, 2 visits each: three searched, one queued
+        for k, f in enumerate(ids[:2]):
+            ndb.execute("UPDATE fields SET status='listed', n_visits=2 WHERE id=?", (f,))
+            for j in range(2):
+                st = "listed" if (k, j) == (1, 1) else "done"
+                ndb.execute("INSERT INTO visits (dir, field_id, mjd, status, searched_at) VALUES (?,?,?,?,?)",
+                            (f"v{k}{j}", f, 55256.5 + j, st, now - 3600 * (3 - k - j) if st == "done" else None))
+    p = N.progress(node)
+    assert p["fields_complete"] == 1 and p["visits_per_field"] == 2 and p["visits_total_est"] == 8
+    assert abs(p["fraction_done"] - 3 / 8) < 1e-9
+    assert p["visits_per_hour"] and abs(p["hours_left"] - 5 / p["visits_per_hour"]) < 0.1
+    assert "37.5%" in N.progress_line(p) and "fields 1/4 complete" in N.progress_line(p)

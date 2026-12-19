@@ -294,6 +294,81 @@ def node_settings(db, s: "C.Settings", log=print) -> None:
             setattr(s, k, v)
 
 
+def progress(node_dir, window_hours: float = 6.0) -> dict:
+    """How far a node's campaign has got: fields and visits done, the
+    estimated total (fields not listed yet at the listed ones' visits per
+    field), the share done, visits per hour over the last ``window_hours``
+    (or since the start) and the hours left at that pace."""
+    if not (Path(node_dir) / C.DB_NAME).exists():
+        raise SystemExit(f"{node_dir}: no campaign here (the node's directory, e.g. ~/neofind/meteorwrong)")
+    db = C.connect(Path(node_dir).resolve())
+    q = lambda s, a=(): db.execute(s, a).fetchone()[0]
+    fields = {r[0]: r[1] for r in db.execute("SELECT status, COUNT(*) FROM fields GROUP BY status")}
+    visits = {r[0]: r[1] for r in db.execute("SELECT status, COUNT(*) FROM visits WHERE redo=0 GROUP BY status")}
+    n_fields = sum(fields.values())
+    listed = fields.get("listed", 0) + fields.get("empty", 0)
+    complete = q("SELECT COUNT(*) FROM fields f WHERE status IN ('listed','empty') AND NOT EXISTS "
+                 "(SELECT 1 FROM visits v WHERE v.field_id=f.id AND v.status NOT IN ('done','failed'))")
+    finished = visits.get("done", 0) + visits.get("failed", 0)
+    known = sum(visits.values())
+    vpf = known / listed if listed else None
+    total = known + (n_fields - listed) * vpf if vpf else None
+    now = time.time()
+    recent = [r[0] for r in db.execute("SELECT searched_at FROM visits WHERE status='done' AND searched_at >= ? "
+                                       "ORDER BY searched_at", (now - window_hours * 3600,))]
+    if len(recent) < 3:  # too few lately: since the first visit searched
+        recent = [r[0] for r in db.execute("SELECT searched_at FROM visits WHERE status='done' "
+                                           "AND searched_at IS NOT NULL ORDER BY searched_at")]
+    span = (now - recent[0]) / 3600 if recent else 0.0
+    rate = len(recent) / span if len(recent) >= 3 and span > 0.05 else None
+    left = max(total - finished, 0) if total is not None else None
+    return {"fields": n_fields, "fields_listed": listed, "fields_complete": complete,
+            "fields_not_started": fields.get("pending", 0), "visits_done": visits.get("done", 0),
+            "visits_failed": visits.get("failed", 0), "visits_known": known,
+            "visits_per_field": round(vpf, 2) if vpf else None,
+            "visits_total_est": int(round(total)) if total is not None else None,
+            "fraction_done": finished / total if total else 0.0,
+            "visits_per_hour": round(rate, 2) if rate else None,
+            "hours_left": round(left / rate, 1) if rate and left is not None else None,
+            "last_searched": max(recent) if recent else None}
+
+
+def progress_line(p: dict, width: int = 30) -> str:
+    """One line: a bar, the share done, counts, the pace and time left."""
+    f = p["fraction_done"]
+    bar = "#" * int(round(f * width)) + "-" * (width - int(round(f * width)))
+    tot = p["visits_total_est"]
+    s = (f"[{bar}] {f:5.1%}  visits {p['visits_done'] + p['visits_failed']}/"
+         f"{'~' + str(tot) if tot is not None else '?'}  fields {p['fields_complete']}/{p['fields']} complete")
+    if p["visits_per_hour"]:
+        h = p["hours_left"]
+        s += f"  {p['visits_per_hour']:.1f}/h"
+        if h is not None:
+            s += f", ~{h / 24:.1f} days left" if h >= 48 else f", ~{h:.0f} h left"
+    return s
+
+
+def print_progress(node_dir, watch: float = 0.0) -> None:
+    """The node's progress; with ``watch``, again every ``watch`` seconds
+    (Ctrl+C to stop)."""
+    while True:
+        p = progress(node_dir)
+        stamp = datetime.now().strftime("%H:%M")
+        if not watch:
+            print(progress_line(p))
+            print(f"  fields: {p['fields_complete']} complete, {p['fields_listed'] - p['fields_complete']} under way, "
+                  f"{p['fields_not_started']} not started (of {p['fields']})")
+            print(f"  visits: {p['visits_done']} searched, {p['visits_failed']} failed, "
+                  f"{p['visits_known'] - p['visits_done'] - p['visits_failed']} queued; "
+                  f"{p['visits_per_field'] or '?'} per field so far, ~{p['visits_total_est'] or '?'} in all")
+            if p["last_searched"]:
+                ago = (time.time() - p["last_searched"]) / 60
+                print(f"  last visit searched {ago:.0f} min ago")
+            return
+        print(f"{stamp}  {progress_line(p)}", flush=True)
+        time.sleep(watch)
+
+
 def _visit_files(node_dir: Path, d: str, fits: bool):
     """(path, name in the pack) of a searched visit's files and its W4
     twin's; FITS only with ``fits`` (the W3 ones kept for an ADES report)."""

@@ -324,6 +324,11 @@ def cmd_node(a):
         N.pack(a.dir, a.output, everything=a.all, fits=a.fits)
     elif a.action == "merge":
         N.merge(a.dir, a.file)
+    elif a.action == "status":
+        try:
+            N.print_progress(a.dir, watch=a.watch)
+        except KeyboardInterrupt:
+            pass
     return 0
 
 
@@ -634,12 +639,13 @@ def main(argv=None) -> int:
 
     q = sub.add_parser("node", help="a chunk of the campaign searched on another machine: assign fields to it, "
                                     "set it up, pack its results, merge them back (neowise/node.py)")
-    q.add_argument("action", choices=("assign", "init", "pack", "merge", "release"),
+    q.add_argument("action", choices=("assign", "init", "pack", "merge", "release", "status"),
                    help="assign (main): fields for a node, as a file to copy to it; init (node): a node campaign "
                         "from that file; pack (node): what it searched since the last pack, as a .tar.gz; "
                         "merge (main): a pack into the campaign; release (main): a node's unfinished fields "
-                        "back to the queue")
-    q.add_argument("dir", help="the main campaign's directory (assign, merge, release) or the node's (init, pack)")
+                        "back to the queue; status (node): percent done, pace and time left")
+    q.add_argument("dir", help="the main campaign's directory (assign, merge, release) or the node's "
+                               "(init, pack, status)")
     q.add_argument("file", nargs="?", help="init: the assignment file; merge: the pack")
     q.add_argument("--name", help="assign, release: the node's name (e.g. meteorwrong)")
     q.add_argument("--fields", type=int, default=500, help="assign: how many fields (default 500)")
@@ -650,6 +656,8 @@ def main(argv=None) -> int:
     q.add_argument("--all", action="store_true", help="pack: every searched visit, not only those since the last pack")
     q.add_argument("--no-fits", dest="fits", action="store_false",
                    help="pack: without the W3 FITS kept for an ADES report (much smaller)")
+    q.add_argument("--watch", type=float, default=0.0, metavar="SECONDS",
+                   help="status: a progress line every SECONDS (e.g. 300) until Ctrl+C")
     q.set_defaults(func=cmd_node)
 
     q = sub.add_parser("link", help="link detections of one uncatalogued object months apart (links.json); "

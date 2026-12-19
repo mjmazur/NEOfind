@@ -5,6 +5,8 @@
 #
 # JOBS searches at a time (default 2), each with CPUs/JOBS threads. Stop it
 # with Ctrl+C or `neowise campaign stop NODE_DIR`; run it again to resume.
+# How far it has got (percent done, pace, time left), from another terminal:
+#   .venv/bin/python -m neowise node status NODE_DIR [--watch 300]
 # Pack the results at any time, also while it runs:
 #   .venv/bin/python -m neowise node pack NODE_DIR
 set -euo pipefail

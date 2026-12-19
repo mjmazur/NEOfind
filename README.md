@@ -1447,6 +1447,7 @@ neowise node assign ~/neofind/campaign_w3w4 --name meteorwrong --fields 500 [--l
 neowise node init ~/neofind/meteorwrong ASSIGNMENT.json    # again with a later assignment: adds its fields
 scripts/node_run.sh ~/neofind/meteorwrong                  # around the clock, CPU only (JOBS=2 by default)
 neowise node pack ~/neofind/meteorwrong                    # -> packs/<name>_<time>_<n>visits.tar.gz
+neowise node status ~/neofind/meteorwrong [--watch 300]    # percent done, visits per hour, time left
 
 # main machine
 neowise node merge ~/neofind/campaign_w3w4 PACK.tar.gz
