@@ -112,3 +112,25 @@ def test_sheet_info_names_the_catalogued_object(monkeypatch):
                     "v_mag": 22.06}
     assert review.sheet_info({"near_known": {"id": "380673"}}, cat)["name"].startswith("near ")
     assert review.sheet_info({}, cat) == {"name": "not catalogued"}
+
+
+def test_the_w4_stacks_go_on_a_sheet_of_their_own(tmp_path):
+    """With ``w4_path`` the blind sheet is W3 alone and the W4 stacks
+    (purple borders) are on a second sheet; without W4 frames there's none."""
+    from PIL import Image
+    rng = np.random.default_rng(5)
+    det = _det(10.0, 5.0, rate_deg_day=0.03)
+    frames = [_frame(0.0, (10.01, 5.01), (f["ra_deg"], f["dec_deg"]), rng) for f in det["frames"]]
+    w4 = [_frame(0.0, (10.01, 5.01), (f["ra_deg"], f["dec_deg"]), rng) for f in det["frames"]]
+    doc = _doc(det)
+
+    def purple(p):
+        a = np.asarray(Image.open(p).convert("RGB"))
+        return any(np.all(a == c, axis=2).any() for c in review.W4_BORDERS)
+    one = review.write_sheet(frames, doc, 0, tmp_path / "one.png", blind=True, w4_frames=w4)
+    assert purple(one)  # without w4_path: on the one sheet, as before
+    p, p4 = tmp_path / "det000.png", tmp_path / "det000_w4.png"
+    review.write_sheet(frames, doc, 0, p, blind=True, w4_frames=w4, w4_path=p4)
+    assert not purple(p) and purple(p4)
+    review.write_sheet(frames, doc, 0, p, blind=True, w4_frames=None, w4_path=p4)
+    assert not purple(p) and not p4.exists()

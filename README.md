@@ -391,11 +391,20 @@ sheet per suspect to `DIR/review/` (`index.html` shows them all):
   crosshair. On faint detections at the score floor (~8), confirmed
   catalogued asteroids show in both halves and a discarded detection
   in one;
-- on the campaign's blind sheets (since 2026-12-19, when the W4 twin's
-  images are still there), the same three stacks in W4 with purple
-  borders, from the W4 exposures of the frames used. W4 is a separate
+- on a second sheet of the campaign's (`detNNN_w4.png`, since
+  2026-12-19, when the W4 twin's images are still there), the same three
+  stacks in W4 with purple borders, from the W4 exposures of the frames
+  used. The reviewer shows it only off the blind tabs (To review, All),
+  once the detection has a verdict, so the first look is W3 alone and W4
+  can settle likely against confirmed. W4 is a separate
   detector, so a W3 artefact doesn't show there; its PSF is twice W3's
-  and noisier, so a faint mover may not either. Under the last panel: the
+  and noisier, so a faint mover may not either. Visits searched before
+  then get them from `neowise w4-backfill OUT [--verdicts confirmed,likely]
+  [--jobs 3]` (neowise/w4backfill.py): the W4 frames (and the W3 ones if
+  gone) downloaded again, every detection's blind sheet in the visit
+  redrawn, both sheets, the FITS deleted again (visits whose blind sheets
+  got W4 drawn in, before it had a sheet of its own, go first);
+  `OUT/w4_backfill.json` says when each visit was done. Resumable. Under the last panel: the
   object's name, discovery date and site (JPL Small-Body Database, cached
   in `review/discovery.json`; `--all` makes sheets for known objects too)
   and V magnitude, or "not catalogued".

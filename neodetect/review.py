@@ -374,7 +374,7 @@ W4_BORDERS = ((200, 120, 255), (150, 110, 210))  # the W4 stack, its even/odd ha
 
 def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
                 max_cols: int = 9, info: Optional[dict] = None, blind: bool = False,
-                w4_frames: Optional[list] = None) -> Path:
+                w4_frames: Optional[list] = None, w4_path=None) -> Path:
     """PNG contact sheet for detection ``i``: per frame, the image (upper)
     and the difference (lower) around the track, north up, marked at its
     position; frames the score didn't use have an orange border, masked
@@ -396,7 +396,9 @@ def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
     artefact of the W3 one doesn't show there, while an asteroid is
     usually as bright or brighter at 22 um. Its single frames aren't
     drawn: at twice W3's PSF and with more noise a faint mover seldom
-    shows on one."""
+    shows on one. With ``w4_path`` the sheet at ``path`` goes without
+    them and the one with them is written to ``w4_path`` (none: removed),
+    so a blind review can be shown W3 alone and W4 kept for later."""
     import warnings
     from PIL import Image, ImageDraw
     from .io import default_psf_fwhm_arcsec
@@ -417,87 +419,98 @@ def write_sheet(frames, doc: dict, i: int, path, half: int = 12, zoom: int = 4,
                 st4 = stamps(f4, d4, half, doc["stats"]["pixel_scale_arcsec"])
                 used4 = [x for x in st4 if d4["frames"][x[0]]["used"]]
                 w4 = stack_panels(used4, default_psf_fwhm_arcsec(f4[0]) / doc["stats"]["pixel_scale_arcsec"])
+        plain = stacks
         if w4:
             stacks = [("W3 " + x[0],) + tuple(x[1:]) for x in stacks]
             w4 = [("W4 " + x[0],) + tuple(x[1:]) for x in w4]
-    vals = np.concatenate([s[2].ravel() for s in st] or [np.zeros(1)])
-    vals = vals[np.isfinite(vals)]
-    if vals.size:
-        sig = 1.4826 * float(np.median(np.abs(vals - np.median(vals)))) or 1.0
-    else:
-        sig = 1.0
-    size = (2 * half + 1) * zoom
-    head = 30
-    n_panels = len(st) + len(stacks) + len(w4)
-    ncol = min(max(n_panels, 1), max_cols)
-    nrow = max(1, math.ceil(n_panels / max_cols))
-    lines = []
-    if info and not blind:
-        lines = [info.get("name") or ""]
-        if info.get("discovered"):
-            lines.append(f"disc. {info['discovered']}")
-        if info.get("site"):
-            lines.append(info["site"])
-        if info.get("v_mag") is not None:
-            lines.append(f"V {info['v_mag']:.1f}")
-    foot = 12 * len(lines) + 4 if lines else 0
-    W, H = ncol * (size + 4), head + nrow * (2 * size + 22) + foot
-    canvas = Image.new("RGB", (W, H), (0, 0, 0))
-    dr = ImageDraw.Draw(canvas)
-    mag = f"mag {d['mag']:.2f}" if d.get("mag") is not None else ""
-    nk = d.get("near_known")
-    tag = "" if blind else d.get("status", "")
-    if blind:
-        pass
-    elif nk:
-        tag += f" ({nk['name']} {nk['sep_arcsec']:.0f}\")"
-    elif d.get("known"):
-        tag += f" ({d['known']})"
-    dr.text((4, 2), f"#{i}  score {d['score']:.1f}  {d['n_frames_used']}/{d['n_frames_covered']} frames  "
-                    f"{d['rate_deg_day']:.3f} deg/day  PA {d['pa_deg']:.0f}  {mag}", fill=(255, 255, 255))
-    conf = (f"  {d['confirm_band']} {d['confirm_score']:.1f}" if d.get("confirm_score") is not None else "")
-    dr.text((4, 15), f"RA {d['ra_deg']:.5f}  Dec {d['dec_deg']:+.5f}  {tag}{conf}", fill=(200, 200, 200))
 
-    def panel(n, label, img, diff, s, border=None, s_img=None, smooth=False):
-        r, c = divmod(n, max_cols)
-        x0, y0 = c * (size + 4), head + r * (2 * size + 22)
-        si = s if s_img is None else s_img
-        ranges = (((img, -2 * si, 12 * si), (diff, -2 * s, 6 * s)) if smooth else
-                  ((img, -3 * si, 15 * si), (diff, -3 * s, 8 * s)))
-        for row, (a, lo, hi) in enumerate(ranges):
-            u8 = (np.clip((np.nan_to_num(a, nan=lo) - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
-            rgb = np.repeat(u8[::-1, :, None], 3, axis=2)
-            rgb[np.isnan(a)[::-1]] = (20, 30, 70)  # masked / off the frame
-            canvas.paste(Image.fromarray(rgb).resize((size, size), Image.BICUBIC if smooth else Image.NEAREST),
-                         (x0, y0 + 12 + row * (size + 2)))
-            yy = y0 + 12 + row * (size + 2)
-            cx, cy = x0 + size / 2, yy + size / 2
-            for a0, b0 in ((-3 * zoom - 6, -3 * zoom), (3 * zoom, 3 * zoom + 6)):
-                dr.line([cx + a0, cy, cx + b0, cy], fill=(255, 60, 60))
-                dr.line([cx, cy + a0, cx, cy + b0], fill=(255, 60, 60))
-            if border:
-                dr.rectangle([x0, yy, x0 + size - 1, yy + size - 1], outline=border)
-        dr.text((x0 + 2, y0), label, fill=(255, 255, 255))
+    def draw(stacks, w4, path):
+        vals = np.concatenate([s[2].ravel() for s in st] or [np.zeros(1)])
+        vals = vals[np.isfinite(vals)]
+        if vals.size:
+            sig = 1.4826 * float(np.median(np.abs(vals - np.median(vals)))) or 1.0
+        else:
+            sig = 1.0
+        size = (2 * half + 1) * zoom
+        head = 30
+        n_panels = len(st) + len(stacks) + len(w4)
+        ncol = min(max(n_panels, 1), max_cols)
+        nrow = max(1, math.ceil(n_panels / max_cols))
+        lines = []
+        if info and not blind:
+            lines = [info.get("name") or ""]
+            if info.get("discovered"):
+                lines.append(f"disc. {info['discovered']}")
+            if info.get("site"):
+                lines.append(info["site"])
+            if info.get("v_mag") is not None:
+                lines.append(f"V {info['v_mag']:.1f}")
+        foot = 12 * len(lines) + 4 if lines else 0
+        W, H = ncol * (size + 4), head + nrow * (2 * size + 22) + foot
+        canvas = Image.new("RGB", (W, H), (0, 0, 0))
+        dr = ImageDraw.Draw(canvas)
+        mag = f"mag {d['mag']:.2f}" if d.get("mag") is not None else ""
+        nk = d.get("near_known")
+        tag = "" if blind else d.get("status", "")
+        if blind:
+            pass
+        elif nk:
+            tag += f" ({nk['name']} {nk['sep_arcsec']:.0f}\")"
+        elif d.get("known"):
+            tag += f" ({d['known']})"
+        dr.text((4, 2), f"#{i}  score {d['score']:.1f}  {d['n_frames_used']}/{d['n_frames_covered']} frames  "
+                        f"{d['rate_deg_day']:.3f} deg/day  PA {d['pa_deg']:.0f}  {mag}", fill=(255, 255, 255))
+        conf = (f"  {d['confirm_band']} {d['confirm_score']:.1f}" if d.get("confirm_score") is not None else "")
+        dr.text((4, 15), f"RA {d['ra_deg']:.5f}  Dec {d['dec_deg']:+.5f}  {tag}{conf}", fill=(200, 200, 200))
 
-    for n, (k, img, diff) in enumerate(st):
-        z = d["frames"][k]["z"]
-        panel(n, f"{k}" + (f" z={z:.1f}" if z is not None else ""), img, diff, sig,
-              None if d["frames"][k]["used"] else (255, 180, 0))
-    for j, (label, img, diff, s_img, s_diff) in enumerate(stacks):
-        panel(len(st) + j, label, img, diff, s_diff, (60, 220, 90) if j == 0 else (60, 160, 220), s_img, smooth=True)
-    for j, (label, img, diff, s_img, s_diff) in enumerate(w4):
-        panel(len(st) + len(stacks) + j, label, img, diff, s_diff, W4_BORDERS[min(j, 1)], s_img, smooth=True)
-    if stacks or w4:
-        r, c = divmod(len(st) + len(stacks) + len(w4) - 1, max_cols)
-        x0, y0 = c * (size + 4), head + r * (2 * size + 22) + 2 * size + 18
-        if x0 + 6 * max(map(len, lines or [""])) > W:  # keep the text on the sheet
-            x0 = max(0, W - 6 * max(map(len, lines)) - 2)
-        for j, line in enumerate(lines):
-            dr.text((x0 + 2, y0 + 12 * j), line, fill=(120, 230, 140))
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(path)
-    return path
+        def panel(n, label, img, diff, s, border=None, s_img=None, smooth=False):
+            r, c = divmod(n, max_cols)
+            x0, y0 = c * (size + 4), head + r * (2 * size + 22)
+            si = s if s_img is None else s_img
+            ranges = (((img, -2 * si, 12 * si), (diff, -2 * s, 6 * s)) if smooth else
+                      ((img, -3 * si, 15 * si), (diff, -3 * s, 8 * s)))
+            for row, (a, lo, hi) in enumerate(ranges):
+                u8 = (np.clip((np.nan_to_num(a, nan=lo) - lo) / (hi - lo), 0, 1) * 255).astype(np.uint8)
+                rgb = np.repeat(u8[::-1, :, None], 3, axis=2)
+                rgb[np.isnan(a)[::-1]] = (20, 30, 70)  # masked / off the frame
+                canvas.paste(Image.fromarray(rgb).resize((size, size), Image.BICUBIC if smooth else Image.NEAREST),
+                             (x0, y0 + 12 + row * (size + 2)))
+                yy = y0 + 12 + row * (size + 2)
+                cx, cy = x0 + size / 2, yy + size / 2
+                for a0, b0 in ((-3 * zoom - 6, -3 * zoom), (3 * zoom, 3 * zoom + 6)):
+                    dr.line([cx + a0, cy, cx + b0, cy], fill=(255, 60, 60))
+                    dr.line([cx, cy + a0, cx, cy + b0], fill=(255, 60, 60))
+                if border:
+                    dr.rectangle([x0, yy, x0 + size - 1, yy + size - 1], outline=border)
+            dr.text((x0 + 2, y0), label, fill=(255, 255, 255))
+
+        for n, (k, img, diff) in enumerate(st):
+            z = d["frames"][k]["z"]
+            panel(n, f"{k}" + (f" z={z:.1f}" if z is not None else ""), img, diff, sig,
+                  None if d["frames"][k]["used"] else (255, 180, 0))
+        for j, (label, img, diff, s_img, s_diff) in enumerate(stacks):
+            panel(len(st) + j, label, img, diff, s_diff, (60, 220, 90) if j == 0 else (60, 160, 220), s_img, smooth=True)
+        for j, (label, img, diff, s_img, s_diff) in enumerate(w4):
+            panel(len(st) + len(stacks) + j, label, img, diff, s_diff, W4_BORDERS[min(j, 1)], s_img, smooth=True)
+        if stacks or w4:
+            r, c = divmod(len(st) + len(stacks) + len(w4) - 1, max_cols)
+            x0, y0 = c * (size + 4), head + r * (2 * size + 22) + 2 * size + 18
+            if x0 + 6 * max(map(len, lines or [""])) > W:  # keep the text on the sheet
+                x0 = max(0, W - 6 * max(map(len, lines)) - 2)
+            for j, line in enumerate(lines):
+                dr.text((x0 + 2, y0 + 12 * j), line, fill=(120, 230, 140))
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        canvas.save(path)
+        return path
+
+    if w4_path is None:
+        return draw(stacks, w4, path)
+    if w4:  # the same sheet with them, apart
+        draw(stacks, w4, w4_path)
+    else:  # none to show: no stale one left from before
+        Path(w4_path).unlink(missing_ok=True)
+    return draw(plain, [], path)
 
 
 def write_index(doc: dict, rows: List[int], sheet_dir, title: str) -> Path:

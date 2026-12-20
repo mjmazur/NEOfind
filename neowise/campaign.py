@@ -433,11 +433,20 @@ def w4_gate(visit_dir, min_score: float = W4_MIN_SCORE, log=print) -> dict:
     return counts
 
 
+def w4_sheet(sheet) -> Path:
+    """The sheet with the W4 stacks, next to the blind one (``detNNN_w4.png``):
+    the To review tab shows W3 alone, the tabs after a verdict this one."""
+    p = Path(sheet)
+    return p.with_name(p.stem + "_w4" + p.suffix)
+
+
 def blind_sheets(visit_dir, log=print) -> int:
     """A cutout sheet for every detection, without its catalogue match
     (``BLIND_DIR``/detNNN.png): the blind review sees catalogued and
     unknown objects alike. Needs the visit's FITS files; with the W4
-    twin's, the sheets have W4 stacks too."""
+    twin's, a second sheet with W4 stacks too (``w4_sheet``), shown only
+    once the detection has a verdict, so W4 can decide between likely and
+    confirmed without the first look depending on it."""
     from neodetect.cli import _review_frames
     from neodetect.review import companion_frames, write_sheet
     vdir = Path(visit_dir)
@@ -447,7 +456,8 @@ def blind_sheets(visit_dir, log=print) -> int:
         seq = _review_frames(doc, vdir)
         w4 = companion_frames(doc, vdir)
         for i in rows:
-            write_sheet(seq.frames, doc, i, vdir / BLIND_DIR / f"det{i:03d}.png", blind=True, w4_frames=w4)
+            write_sheet(seq.frames, doc, i, vdir / BLIND_DIR / f"det{i:03d}.png", blind=True, w4_frames=w4,
+                        w4_path=w4_sheet(vdir / BLIND_DIR / f"det{i:03d}.png"))
     log(f"{len(rows)} blind sheet(s) in {vdir / BLIND_DIR}")
     return len(rows)
 

@@ -136,7 +136,7 @@ class Game:
         so the cutouts are centred where the asteroid isn't except near
         that epoch. False: no visit with images to make one from."""
         from neodetect.cli import _review_frames
-        from neodetect.review import companion_frames, write_sheet
+        from neodetect.review import write_sheet
         for src in self._sources():
             vdir = Path(src["visit_dir"])
             try:
@@ -156,8 +156,8 @@ class Game:
             dets = list(doc["detections"])
             dets[src["det"]] = d
             sheet = self.dir / "decoys" / f"d{did:05d}.png"
-            write_sheet(seq.frames, dict(doc, detections=dets), src["det"], sheet, blind=True,
-                        w4_frames=companion_frames(doc, vdir))  # like the real cards' sheets
+            write_sheet(seq.frames, dict(doc, detections=dets), src["det"], sheet, blind=True)  # like the
+            # real cards' sheets in To review: W3 alone
             row = dict(src, id=-did, pa=d["pa_deg"], n_frames=d["n_frames_used"], verdict=None, note=None, reviewed=None, grp=None,
                        copies=[], decoy=True, sheet_url=f"/game/sheet/{did}.png",
                        in_frame=[bool(f.get("in_frame")) for f in d["frames"]])

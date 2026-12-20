@@ -409,10 +409,15 @@ class Reviewer:
                 self._det_cache.pop(next(iter(self._det_cache)))
         return dets
 
-    def sheet(self, cid: int):
+    def sheet(self, cid: int, w4: bool = False):
+        """The detection's blind sheet; ``w4``: the one with the W4 stacks
+        (``campaign.w4_sheet``) where there is one, and only once the
+        detection has a verdict, so the blind look is W3 alone."""
         with self.lock:
-            r = self.db.execute("SELECT sheet FROM candidates WHERE id=?", (cid,)).fetchone()
+            r = self.db.execute("SELECT sheet, verdict FROM candidates WHERE id=?", (cid,)).fetchone()
         p = Path(r[0]) if r and r[0] else None
+        if p and w4 and r[1] is not None and C.w4_sheet(p).exists():
+            p = C.w4_sheet(p)
         return p.read_bytes() if p and p.exists() else None
 
     def verdict(self, cid: int, verdict, note: str = "", reviewer: str = None) -> dict:
@@ -984,7 +989,7 @@ def make_handler(rv: Reviewer):
                 png = rv.game.sheet(int(u.path.split("/")[3].split(".")[0]))
                 return self._send(200, png, "image/png") if png else self._send(404, {"error": "no sheet"})
             if u.path.startswith("/sheet/"):
-                png = rv.sheet(int(u.path.split("/")[2].split(".")[0]))
+                png = rv.sheet(int(u.path.split("/")[2].split(".")[0]), w4="w4=1" in (u.query or ""))
                 return self._send(200, png, "image/png") if png else self._send(404, {"error": "no sheet"})
             self._send(404, {"error": "not found"})
 
@@ -1341,7 +1346,7 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
  <div class="card" id="pl-gallery"><h2>Not catalogued: cutout sheets</h2>
   <div class="hint">The confirmed and likely detections with no catalogued asteroid there, the most unusual motion first
    (σ: distance from the main-belt clump in Motion). Click one to open it.</div>
-  <div class="hint sheetkey"><i class="sw" style="border-color:#ffb400"></i><b>Orange border:</b> the search left this frame out. Either its flux on the track was much brighter than the other frames' (a star, cosmic ray or latent image on the track), or the position is off the image or masked (dark blue pixels). Only frames without an orange border count toward the score, the <i class="sw" style="border-color:#3cdc5a"></i>green stack and the orbit fit. Worth a second look: the object plainly visible in an orange frame (a real detection dropped, which costs the orbit a position), or most frames orange (the detection rests on very few frames).<br><i class="sw" style="border-color:#3cdc5a"></i><b>Green border:</b> the stack of the used frames, smoothed to the PSF and stretched by its own noise, so a mover too faint for any one frame shows as a blob on the crosshair. Smoothing makes noise and artefacts look like blobs too, so check the <i class="sw" style="border-color:#3ca0dc"></i><b>blue-bordered</b> half-stacks (even and odd frames apart): a real mover sits on the crosshair in both; a blob in one half only, or off the crosshair, comes from one or two frames.<br><i class="sw" style="border-color:#c878ff"></i><b>Purple border</b> (sheets made since 19 Dec 2026): the same three stacks in W4, from the W4 exposures of the same frames. W4 is a separate detector, so an artefact of the W3 one (a latent, a ghost, a bad pixel) doesn't show there, while an asteroid is usually as bright or brighter at 22 µm. W4's PSF is twice as wide and noisier, so a faint mover can be missing in W4 and still be real: a W4 blob on the crosshair supports it, an empty W4 stack on a bright W3 one is suspicious.</div>
+  <div class="hint sheetkey"><i class="sw" style="border-color:#ffb400"></i><b>Orange border:</b> the search left this frame out. Either its flux on the track was much brighter than the other frames' (a star, cosmic ray or latent image on the track), or the position is off the image or masked (dark blue pixels). Only frames without an orange border count toward the score, the <i class="sw" style="border-color:#3cdc5a"></i>green stack and the orbit fit. Worth a second look: the object plainly visible in an orange frame (a real detection dropped, which costs the orbit a position), or most frames orange (the detection rests on very few frames).<br><i class="sw" style="border-color:#3cdc5a"></i><b>Green border:</b> the stack of the used frames, smoothed to the PSF and stretched by its own noise, so a mover too faint for any one frame shows as a blob on the crosshair. Smoothing makes noise and artefacts look like blobs too, so check the <i class="sw" style="border-color:#3ca0dc"></i><b>blue-bordered</b> half-stacks (even and odd frames apart): a real mover sits on the crosshair in both; a blob in one half only, or off the crosshair, comes from one or two frames.<br><i class="sw" style="border-color:#c878ff"></i><b>Purple border</b> (not in the blind tabs, To review and All: shown once a detection has a verdict, so W4 can settle likely against confirmed; for visits whose W4 images could be had): the same three stacks in W4, from the W4 exposures of the same frames. W4 is a separate detector, so an artefact of the W3 one (a latent, a ghost, a bad pixel) doesn't show there, while an asteroid is usually as bright or brighter at 22 µm. W4's PSF is twice as wide and noisier, so a faint mover can be missing in W4 and still be real: a W4 blob on the crosshair supports it, an empty W4 stack on a bright W3 one is suspicious.</div>
   <div class="gal" id="gal"></div>
   <div class="leg"><a class="act" data-png="gallery" download>Download PNG</a></div>
  </div>
@@ -1497,7 +1502,7 @@ function renderDetail(){
  </div>
  <div class="hint">${isBlind(view)?"Blind: whether this is a catalogued asteroid is shown once it has a verdict.":"The catalogue match is shown because this detection has a verdict."} Upper row: each frame, stars and all. Lower row: the other frames' median subtracted. Green panel: the frames stacked along the track; blue: the even and odd frames stacked apart.
   Keys: C confirm · L likely · D discard · S/→ next · ← previous · U undo · +/− zoom.</div>
- <div class="hint sheetkey"><i class="sw" style="border-color:#ffb400"></i><b>Orange border:</b> the search left this frame out. Either its flux on the track was much brighter than the other frames' (a star, cosmic ray or latent image on the track), or the position is off the image or masked (dark blue pixels). Only frames without an orange border count toward the score, the <i class="sw" style="border-color:#3cdc5a"></i>green stack and the orbit fit. Worth a second look: the object plainly visible in an orange frame (a real detection dropped, which costs the orbit a position), or most frames orange (the detection rests on very few frames).<br><i class="sw" style="border-color:#3cdc5a"></i><b>Green border:</b> the stack of the used frames, smoothed to the PSF and stretched by its own noise, so a mover too faint for any one frame shows as a blob on the crosshair. Smoothing makes noise and artefacts look like blobs too, so check the <i class="sw" style="border-color:#3ca0dc"></i><b>blue-bordered</b> half-stacks (even and odd frames apart): a real mover sits on the crosshair in both; a blob in one half only, or off the crosshair, comes from one or two frames.<br><i class="sw" style="border-color:#c878ff"></i><b>Purple border</b> (sheets made since 19 Dec 2026): the same three stacks in W4, from the W4 exposures of the same frames. W4 is a separate detector, so an artefact of the W3 one (a latent, a ghost, a bad pixel) doesn't show there, while an asteroid is usually as bright or brighter at 22 µm. W4's PSF is twice as wide and noisier, so a faint mover can be missing in W4 and still be real: a W4 blob on the crosshair supports it, an empty W4 stack on a bright W3 one is suspicious.</div>`;
+ <div class="hint sheetkey"><i class="sw" style="border-color:#ffb400"></i><b>Orange border:</b> the search left this frame out. Either its flux on the track was much brighter than the other frames' (a star, cosmic ray or latent image on the track), or the position is off the image or masked (dark blue pixels). Only frames without an orange border count toward the score, the <i class="sw" style="border-color:#3cdc5a"></i>green stack and the orbit fit. Worth a second look: the object plainly visible in an orange frame (a real detection dropped, which costs the orbit a position), or most frames orange (the detection rests on very few frames).<br><i class="sw" style="border-color:#3cdc5a"></i><b>Green border:</b> the stack of the used frames, smoothed to the PSF and stretched by its own noise, so a mover too faint for any one frame shows as a blob on the crosshair. Smoothing makes noise and artefacts look like blobs too, so check the <i class="sw" style="border-color:#3ca0dc"></i><b>blue-bordered</b> half-stacks (even and odd frames apart): a real mover sits on the crosshair in both; a blob in one half only, or off the crosshair, comes from one or two frames.<br><i class="sw" style="border-color:#c878ff"></i><b>Purple border</b> (not in the blind tabs, To review and All: shown once a detection has a verdict, so W4 can settle likely against confirmed; for visits whose W4 images could be had): the same three stacks in W4, from the W4 exposures of the same frames. W4 is a separate detector, so an artefact of the W3 one (a latent, a ghost, a bad pixel) doesn't show there, while an asteroid is usually as bright or brighter at 22 µm. W4's PSF is twice as wide and noisier, so a faint mover can be missing in W4 and still be real: a W4 blob on the crosshair supports it, an empty W4 stack on a bright W3 one is suspicious.</div>`;
  const img=$("#img"); img.onload=()=>{img.style.width=img.naturalWidth*zoom+"px"}; showSheet(c); showTrack(c);
  $("#bOk").onclick=()=>decide("confirmed"); $("#bMid").onclick=()=>decide("likely"); $("#bBad").onclick=()=>decide("rejected");
  $("#bSkip")&&($("#bSkip").onclick=()=>move(1)); $("#bUndo")&&($("#bUndo").onclick=()=>decide(null));
@@ -1525,7 +1530,8 @@ async function claimCur(c){
 // The sheets of the detections next to the one on screen, fetched while it is being judged and kept as
 // object URLs (the server sends no-store, so the browser's own cache can't be relied on).
 const sheetCache=new Map(), sheetReady=new Map(), SHEET_KEEP=16;
-const sheetUrl=c=>c.sheet_url||`/sheet/${c.id}.png`;
+// W4 stacks only off the blind tabs (once there's a verdict): the first look is W3 alone
+const sheetUrl=c=>c.sheet_url||`/sheet/${c.id}.png${isBlind(view)?"":"?w4=1"}`;
 function preload(url){
  if(!sheetCache.has(url)) sheetCache.set(url, fetch(url).then(r=>r.ok?r.blob():Promise.reject(r.status))
   .then(b=>{const u=URL.createObjectURL(b); sheetReady.set(url,u); return u})
@@ -1620,7 +1626,7 @@ function copiesHtml(c){
  return `<details class="copies"><summary>Also found in ${cp.length} other search${cp.length>1?"es":""}: the same object by position and motion.
   Your verdict applies to all ${cp.length+1}, and all their positions go into one orbit fit.</summary>
   ${cp.map(x=>`<div class="copy"><div class="s">${field(x.visit_dir)} #${x.det} · ${when(x.t_ref)} UTC · score ${fmt(x.score,1)} on ${x.n_frames} fr</div>
-   <div class="sheet"><img loading="lazy" src="/sheet/${x.id}.png" alt="cutout sheet of the copy"></div></div>`).join("")}</details>`;
+   <div class="sheet"><img loading="lazy" src="/sheet/${x.id}.png${isBlind(view)?"":"?w4=1"}" alt="cutout sheet of the copy"></div></div>`).join("")}</details>`;
 }
 async function decide(v){
  const c=items[sel]; if(!c)return;
@@ -1865,7 +1871,7 @@ function galleryCards(G){
   (o.sigma!=null?`<span class="sig">${fmt(o.sigma,0)}σ from the main belt</span>`:"")+
   `<span>${fmt(o.rate,3)}°/day at PA ${fmt(o.pa,0)}°</span><span>arc ${arcSpan(o)}</span><span>RA ${fmt(o.ra,4)} Dec ${o.dec>=0?"+":""}${fmt(o.dec,4)}</span>`+
   `<span>${new Date((o.t_ref-40587)*86400000).toISOString().slice(0,16).replace("T"," ")} UTC</span><span>score ${fmt(o.score,1)}</span>`+
-  (o.near?`<span>near ${esc(o.near)}</span>`:"")+`</div><div class="sheet"><img loading="lazy" src="/sheet/${o.id}.png" alt="cutout sheet of #${o.id}"></div></div>`).join("")
+  (o.near?`<span>near ${esc(o.near)}</span>`:"")+`</div><div class="sheet"><img loading="lazy" src="/sheet/${o.id}.png?w4=1" alt="cutout sheet of #${o.id}"></div></div>`).join("")
   :`<div class="empty">None yet.</div>`;
  $("#gal").querySelectorAll(".gcard").forEach(el=>el.onclick=()=>openCandidate(G[+el.dataset.g]))}
 async function drawPlots(){

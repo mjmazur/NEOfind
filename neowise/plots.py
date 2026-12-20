@@ -1870,8 +1870,13 @@ def sheets(db, ids) -> dict:
     ids = list(ids)
     if not ids:
         return {}
-    return {r[0]: r[1] for r in db.execute(f"SELECT id, sheet FROM candidates WHERE id IN ({','.join('?' * len(ids))})",
-                                           ids)}
+    from .campaign import w4_sheet
+    out = {}
+    for cid, sheet, verdict in db.execute(f"SELECT id, sheet, verdict FROM candidates "
+                                          f"WHERE id IN ({','.join('?' * len(ids))})", ids):
+        # with a verdict, the sheet with the W4 stacks where there is one
+        out[cid] = str(w4_sheet(sheet)) if sheet and verdict and w4_sheet(sheet).exists() else sheet
+    return out
 
 
 AQUA = "#1baf7a"  # categorical slot 3

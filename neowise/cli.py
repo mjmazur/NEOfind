@@ -332,6 +332,18 @@ def cmd_node(a):
     return 0
 
 
+def cmd_w4_backfill(a):
+    from . import w4backfill as W
+    verdicts = tuple(a.verdicts.split(","))
+    if a.dry_run:
+        b = W.baked(a.out)
+        print(f"{len(b)} visits with W4 drawn into the blind sheets; "
+              f"{len(W.todo(a.out, verdicts))} more to redraw ({', '.join(verdicts)})")
+        return 0
+    W.run(a.out, verdicts, jobs=a.jobs, limit=a.limit)
+    return 0
+
+
 def cmd_link(a):
     from . import campaign as C, link
     db = C.connect(a.out)
@@ -659,6 +671,17 @@ def main(argv=None) -> int:
     q.add_argument("--watch", type=float, default=0.0, metavar="SECONDS",
                    help="status: a progress line every SECONDS (e.g. 300) until Ctrl+C")
     q.set_defaults(func=cmd_node)
+
+    q = sub.add_parser("w4-backfill", help="W4 stacks on the blind sheets of visits searched before the sheets "
+                                           "had them: the frames downloaded again, the sheets redrawn "
+                                           "(neowise/w4backfill.py)")
+    q.add_argument("out", help="the campaign's directory")
+    q.add_argument("--verdicts", default="confirmed,likely",
+                   help="visits with an uncatalogued detection of these verdicts (default confirmed,likely)")
+    q.add_argument("--jobs", type=int, default=3, help="visits at a time (default 3)")
+    q.add_argument("--limit", type=int, default=None, help="only this many visits")
+    q.add_argument("--dry-run", action="store_true", help="only count the visits")
+    q.set_defaults(func=cmd_w4_backfill)
 
     q = sub.add_parser("link", help="link detections of one uncatalogued object months apart (links.json); "
                                     "--validate: the same on catalogued asteroids")
