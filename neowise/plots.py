@@ -823,7 +823,8 @@ def ecliptic(rows: list, visits: dict) -> dict:
 
 
 SOLAR_GROUPS = {"main belt": ("Hungaria", "MB inner", "MB middle", "MB outer"),
-                "Cybele, Hilda, Trojan": ("Cybele", "Hilda", "Trojan"),
+                "Cybele, Hilda": ("Cybele", "Hilda"),
+                "Jupiter Trojans": ("Trojan",),  # black, as in the other figures
                 "NEA, Mars-crosser": ("NEA", "Mars-crosser")}
 PLANETS = {"Earth": 1.0, "Mars": 1.524, "Jupiter": 5.203}
 
@@ -2152,7 +2153,9 @@ def plot_solar_system(ss: dict, path) -> Path:
     if ss["earth"]:
         e = np.array(ss["earth"])
         ax.plot(e[:, 0], e[:, 1], color=INK, lw=2.2, zorder=4, label="the Earth (WISE) during the visits")
-    colors = dict(zip(ss["groups"], (COLORS["catalogued"], AQUA, COLORS["not catalogued"], MUTE)))
+    colors = {"main belt": COLORS["catalogued"], "Cybele, Hilda": AQUA, "Jupiter Trojans": INK,
+              "NEA, Mars-crosser": COLORS["not catalogued"]}
+    colors.update({g: MUTE for g in ss["groups"] if g not in colors})
     mb = [o for o in ss["objects"] if o["group"] == "main belt" and o["verdict"] == "confirmed"]
     if crowded(len(mb)):
         heat(ax, [o["x"] for o in mb], [o["y"] for o in mb], VIRIDIS, edges, edges, zorder=3,

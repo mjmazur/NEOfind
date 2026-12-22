@@ -300,6 +300,66 @@ def gather(out: Path, mode=P.CATALOGUED) -> dict:
     return n
 
 
+def conclusions(n: dict) -> list:
+    """Remarks for the conclusions, from the same numbers as the results;
+    a remark whose numbers aren't there yet is left out."""
+    d, st = n["data"], n["status"]
+    comp, sf = d["completeness"], d.get("single_frame") or {}
+    pc = lambda x: f"{100 * x:.0f}%"  # noqa: E731
+    R = []
+    s = (f"Stacking reaches below the single-frame limit: the search finds {_pct(comp['found_bright'], comp['n_bright'])} "
+         f"of the catalogued asteroids whose predicted stacked signal-to-noise exceeds {comp['snr_floor']:g}")
+    if sf.get("n"):
+        s += (f", and {100 * sf['under'] / sf['n']:.0f}% of the catalogued asteroids it found never reach "
+              f"z = {sf['eye_z']:g} on any single frame, so no single-frame search could have found them")
+    R.append(s + ". The archive holds more than its single-exposure catalogue.")
+    pu = d.get("purity") or {}
+    s = (f"{n['new_objects']:,} uncatalogued detections were judged real ({n['new_conf']:,} confirmed, "
+         f"{n['new_likely']:,} likely)")
+    if pu.get("n"):
+        t = pu["fit"]["total"]
+        s += (f"; the blind test cards put about {pc(t[1][0])} of the confirmed and {pc(t[1][1])} of the likely as "
+              "real, so the confirmed are a clean sample and the likely a good one")
+    a = (pu.get("again") or {}).get("confirmed")
+    if a and a.get("expected_if_real", 0) >= 3:
+        s += (f", and the confirmed ones found again a day or more later ({a['found_again']} against "
+              f"{a['expected_if_real']:.0f} expected) agree with that")
+    R.append(s + ".")
+    R.append(f"Most are faint main-belt asteroids, but {n['odd']:,} move unlike the main belt and "
+             f"{n['orbits']['neo']:,} of the {n['orbits']['n']:,} fitted orbits give P(NEO) > 0.5. With one ~1-day "
+             "visit each, these are candidates, not discoveries: they need linking across visits or follow-up "
+             "before they can be designated.")
+    if n["game"]:
+        (kr, ko), (dr, do) = n["game"]["known"], n["game"]["decoy"]
+        s = (f"A blind review with hidden catalogued asteroids and decoys measures its own accuracy: {_pct(kr, ko)} "
+             f"of the catalogued kept, {_pct(dr, do)} of the decoys discarded")
+        if pu.get("n"):
+            pi = pu["frames"]["pi"][1]
+            s += (f". The number of frames a track is seen on says more than its score: "
+                  f"{pc(min(pi[:3]))}–{pc(max(pi[:3]))} of the uncatalogued on 3–5 frames are real before review, "
+                  f"{pc(float(sum(pi[6:]) / len(pi[6:])))} on 9 or more, so a verdict on few frames is the weak point")
+        R.append(s + ".")
+    p = n["pre"]
+    if p["candidates"]:
+        R.append(f"{p['candidates']:,} detections of catalogued asteroids precede the Minor Planet Center's first "
+                 f"observation of them, {p['adds']:,} where the position should improve the orbit; {p['reportable']:,} "
+                 "are reportable now [state what was submitted].")
+    dm, sz = d.get("diameters") or {}, d.get("sizes") or {}
+    if dm.get("objects") and dm.get("ratio"):
+        s = (f"The W3 flux gives diameters for {dm['objects']:,} catalogued asteroids, within "
+             f"{100 * abs(1 - dm['ratio']):.0f}% of NEOWISE's in the median")
+        if sz.get("w3_offset") is not None:
+            s += (f", once the {sz['w3_offset']:.2f} mag offset of this search's W3 magnitudes from WISE's catalogue "
+                  "is taken out [its cause to be found]")
+        R.append(s + "; many have no NEOWISE diameter, since stacking measures them where single frames could not.")
+    if st.get("remaining_visits"):
+        R.append(f"The search is not finished: ~{st['remaining_visits']:,} visits near the ecliptic remain "
+                 f"(~{st.get('projected_active_hours', 0):,} h at the present rate), and the rest of the sky beyond it.")
+    R.append("The pipeline and its results [code repository and data archive, with DOIs] are public, and the method "
+             "applies to the post-cryogenic NEOWISE W1/W2 years and to other archival surveys.")
+    return R
+
+
 def outline(n: dict, journal: str, title: str) -> str:
     J = JOURNALS[journal]
     d, st = n["data"], n["status"]
@@ -402,6 +462,9 @@ def outline(n: dict, journal: str, title: str) -> str:
     w("### 3.3 Blind visual review")
     w("- Every detection reviewed as a cutout sheet: frames, difference images, a PSF-smoothed weighted stack, and "
       "even/odd half-stacks (a real mover appears in both).")
+    w("- W4 as a last check: the same three stacks from the W4 exposures of the frames used (a separate "
+      "detector, so a W3 artefact doesn't show there; twice the PSF, so a faint mover may not either), on a "
+      "second sheet the reviewer sees only after the blind W3 verdict, to settle likely against confirmed.")
     w("- The catalogue match is hidden until the verdict; the queue holds every uncatalogued detection with ~5 "
       "randomly chosen catalogued ones per uncatalogued one, and decoys (catalogued tracks with reversed motion) "
       "as negative controls.")
@@ -611,7 +674,8 @@ def outline(n: dict, journal: str, title: str) -> str:
     w("")
     w("## 6 Conclusions")
     w("")
-    w("- [Three or four sentences: method, completeness, new objects, precoveries, availability of code/data.]")
+    for x in conclusions(n):
+        w(f"- {x}")
     w("")
     w("## Figures (from `neowise plots OUT` / the PDF report)")
     w("")
@@ -1093,6 +1157,9 @@ def _media(n: dict, media: Path, log=print) -> dict:
                     picks = _examples(n)
                     new = _example_sheet(n)
                     if new is not None:
+                        w4 = C.w4_sheet(new["sheet"])
+                        if w4.exists():  # with the W4 stacks, as the reviewer sees it after the verdict
+                            new = dict(new, sheet=str(w4), w4=True)
                         picks.append(("uncatalogued, high P(real)", new))
                     if not picks:
                         continue
@@ -1185,6 +1252,8 @@ def _example_note(letter, lab, p) -> str:
                f"P(real) {p['p_real']:.3f}")
     return (f"({letter}) {lab.capitalize()}: {who}, W3 {p['mag']:.2f}, track score {p['score']:.1f} on "
             f"{p['n_frames']} frames, {p['rate']:.3f} deg/day"
+            + ("; with the W4 stacks (purple), shown to the reviewer after the blind W3 verdict"
+               if p.get("w4") else "")
             + (f", in a crowded field ({100 * p['confusion']:.0f}% of its sky near a star or other fixed source, "
                f"galactic latitude {int(round(p['b'])):+d} deg)" if lab == "noisy" else "") + ".")
 
@@ -1394,6 +1463,18 @@ NEO_LIST_MAX = 70  # rows of the side-by-side table in the paper (the report lis
 NEO_LIST_PAGE = 40  # rows of it in one float: the rest in a "continued" float (70 don't fit a page)
 
 
+def fit_tables(tex: str) -> str:
+    """Each full-width table (``tabular*`` stretched to the text width) as a
+    plain tabular scaled down to the text width where it's wider (the
+    ``fitwidth`` environment in the preamble): Icarus's 12 pt review style
+    ran the wide ones off the page, and one ran over a little in the others."""
+    import re
+    tex = re.sub(r"\\begin\{tabular\*\}\{\\textwidth\}\{@\{\\extracolsep\{\\fill\}\}([^}]*)\}",
+                 lambda m: r"\begin{fitwidth}" + "\n" + r"\begin{tabular}{" + m.group(1) + "}",
+                 tex)
+    return tex.replace(r"\end{tabular*}", r"\end{tabular}" + "\n" + r"\end{fitwidth}")
+
+
 TABLE_PAGE_ROWS = {"icarus": 25}  # rows of a table in one float (Icarus's review style is 12 pt); else 40
 
 
@@ -1585,6 +1666,11 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
 \usepackage{textcomp}
 \usepackage{graphicx}
 \usepackage{amssymb}
+\usepackage{graphicx}
+% a table scaled down to the text width where it's wider (fit_tables)
+\newsavebox{\fitbox}
+\newenvironment{fitwidth}{\begin{lrbox}{\fitbox}}{\end{lrbox}%
+\ifdim\wd\fitbox>\textwidth\resizebox{\textwidth}{!}{\usebox{\fitbox}}\else\usebox{\fitbox}\fi}
 \usepackage{tikz}
 \usetikzlibrary{positioning}
 """
@@ -1595,6 +1681,11 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
 \maxdeadcycles=1000
 \usepackage{textcomp}
 \usepackage{amssymb}
+\usepackage{graphicx}
+% a table scaled down to the text width where it's wider (fit_tables)
+\newsavebox{\fitbox}
+\newenvironment{fitwidth}{\begin{lrbox}{\fitbox}}{\end{lrbox}%
+\ifdim\wd\fitbox>\textwidth\resizebox{\textwidth}{!}{\usebox{\fitbox}}\else\usebox{\fitbox}\fi}
 \usepackage{tikz}
 \usetikzlibrary{positioning}
 """
@@ -1605,6 +1696,11 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
 \maxdeadcycles=1000
 \usepackage{textcomp}
 \usepackage{amssymb}
+\usepackage{graphicx}
+% a table scaled down to the text width where it's wider (fit_tables)
+\newsavebox{\fitbox}
+\newenvironment{fitwidth}{\begin{lrbox}{\fitbox}}{\end{lrbox}%
+\ifdim\wd\fitbox>\textwidth\resizebox{\textwidth}{!}{\usebox{\fitbox}}\else\usebox{\fitbox}\fi}
 \usepackage{tikz}
 \usetikzlibrary{positioning}
 """
@@ -1617,6 +1713,11 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
 \usepackage{graphicx}
 \usepackage{amssymb}
 \usepackage{lineno}
+\usepackage{graphicx}
+% a table scaled down to the text width where it's wider (fit_tables)
+\newsavebox{\fitbox}
+\newenvironment{fitwidth}{\begin{lrbox}{\fitbox}}{\end{lrbox}%
+\ifdim\wd\fitbox>\textwidth\resizebox{\textwidth}{!}{\usebox{\fitbox}}\else\usebox{\fitbox}\fi}
 \usepackage{tikz}
 \usetikzlibrary{positioning}
 \setcitestyle{aysep={,}}
@@ -1636,6 +1737,11 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
 \usepackage{amssymb}
 \usepackage[margin=2.5cm]{geometry}
 \usepackage[authoryear,round]{natbib}
+\usepackage{graphicx}
+% a table scaled down to the text width where it's wider (fit_tables)
+\newsavebox{\fitbox}
+\newenvironment{fitwidth}{\begin{lrbox}{\fitbox}}{\end{lrbox}%
+\ifdim\wd\fitbox>\textwidth\resizebox{\textwidth}{!}{\usebox{\fitbox}}\else\usebox{\fitbox}\fi}
 \usepackage{tikz}
 \usetikzlibrary{positioning}
 \usepackage{hyperref}
@@ -1689,7 +1795,9 @@ def write_tex(n: dict, journal: str, title: str, md: str, directory: Path, log=p
         body = _body(lines)
         L.append(body)
         if h.startswith("4 "):
-            L.append(split_tables(_tables(n), TABLE_PAGE_ROWS.get(journal, 40)))
+            tabs = split_tables(_tables(n), TABLE_PAGE_ROWS.get(journal, 40))
+            tabs = fit_tables(tabs)  # the wide tables shrunk to the page, not run off it
+            L.append(tabs)
         cited = [m for m in re.findall(r"\\ref\{fig:([^}]*)\}", body) if m not in placed]
         if h.startswith("4 "):
             cited += [f[0] for f in FIGURES if f[0] not in cited and f[0] not in placed and

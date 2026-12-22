@@ -1330,7 +1330,7 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
  <div class="card" id="pl-solar"><h2>Solar system</h2>
   <div class="hint">Where the catalogued confirmed and likely detections' asteroids were, seen from ecliptic north (x toward the vernal equinox),
    from their catalogued distances; grey, every catalogued asteroid on a searched field. Black: the Earth, and WISE with it, during the visits.</div>
-  <div class="leg" id="ssLeg"><span class="catdot"><i style="background:var(--cat)"></i>main belt</span><span class="heatleg"></span><span><i style="background:var(--aqua)"></i>Cybele, Hilda, Trojan</span>
+  <div class="leg" id="ssLeg"><span class="catdot"><i style="background:var(--cat)"></i>main belt</span><span class="heatleg"></span><span><i style="background:var(--aqua)"></i>Cybele, Hilda</span><span><i style="background:var(--ink)"></i>Jupiter Trojans</span>
    <span><i style="background:var(--new)"></i>NEA, Mars-crosser</span><span><i style="border:2px solid var(--mute);box-sizing:border-box"></i>ring: likely</span><span class="catdot"><i style="background:var(--field)"></i>on a searched field</span></div>
   <svg class="chart" id="solar" viewBox="0 0 640 640" style="max-width:720px"></svg>
   <div class="leg"><a class="act" data-png="solar_system" download>Download PNG</a></div>
@@ -2029,7 +2029,7 @@ function solarChart(P){
  else g+=`<path fill="var(--field)" d="${P.context.map(([x,y])=>`M${F.X(x).toFixed(1)} ${F.Y(y).toFixed(1)}h1.5v1.5h-1.5z`).join("")}"/>`;
  if(P.earth.length) g+=`<path d="${P.earth.map(([x,y],i)=>(i?"L":"M")+F.X(x).toFixed(1)+" "+F.Y(y).toFixed(1)).join("")}" fill="none" stroke="var(--ink)" stroke-width="3"/>`;
  g+=`<circle cx="${F.X(0)}" cy="${F.Y(0)}" r="6" fill="#eda100"/>`;
- const col={"main belt":"var(--cat)","Cybele, Hilda, Trojan":"var(--aqua)","NEA, Mars-crosser":"var(--new)"}, os=P.objects;
+ const col={"main belt":"var(--cat)","Cybele, Hilda":"var(--aqua)","Jupiter Trojans":"var(--ink)","NEA, Mars-crosser":"var(--new)"}, os=P.objects;
  const mbc=o=>o.group==="main belt"&&o.verdict==="confirmed", mb=os.filter(mbc), heat=mb.length>HEAT_MIN, cells=heat?heatCells(mb,o=>F.X(o.x),o=>F.Y(o.y),5):[];
  if(heat){g+=heatSvg(cells,5,"viridis",0.14,1,ctxCells.length); keys.unshift(["main belt, confirmed",mb.length,heatMax(cells)])}
  const order=os.map((o,i)=>i).filter(i=>!(heat&&mbc(os[i]))).sort((a,b)=>(os[a].group!=="main belt")-(os[b].group!=="main belt"));
