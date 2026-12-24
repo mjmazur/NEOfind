@@ -1454,7 +1454,7 @@ neowise node assign ~/neofind/campaign_w3w4 --name meteorwrong --fields 500 [--l
 
 # the node
 neowise node init ~/neofind/meteorwrong ASSIGNMENT.json    # again with a later assignment: adds its fields
-scripts/node_run.sh ~/neofind/meteorwrong                  # around the clock, CPU only (JOBS=2 by default)
+scripts/node_run.sh ~/neofind/meteorwrong                  # around the clock, CPU only (JOBS=2 by default); restarts after a crash
 neowise node pack ~/neofind/meteorwrong                    # -> packs/<name>_<time>_<n>visits.tar.gz
 neowise node status ~/neofind/meteorwrong [--watch 300]    # percent done, visits per hour, time left
 
@@ -1462,6 +1462,14 @@ neowise node status ~/neofind/meteorwrong [--watch 300]    # percent done, visit
 neowise node merge ~/neofind/campaign_w3w4 PACK.tar.gz
 neowise node release ~/neofind/campaign_w3w4 --name meteorwrong   # node retired: its unfinished fields back
 ```
+
+`node_run.sh` watches for crashes: when the campaign dies (a segmentation
+fault, or any exit but a clean one) it kills the searches the crashed run
+left behind and starts it again after a minute (longer if it keeps crashing
+soon after starting); the visits being searched are searched again. Ctrl+C
+or `neowise campaign stop` ends it for good. Each crash, with its signal and
+the Python stack at the crash (`PYTHONFAULTHANDLER`), goes in
+`NODE_DIR/crashes.log`; all error output in `NODE_DIR/node_stderr.log`.
 
 **Windows.** The code needs Linux (process groups, `fcntl` locks), so on
 Windows it runs in WSL2, which is a real Ubuntu at close to native CPU
