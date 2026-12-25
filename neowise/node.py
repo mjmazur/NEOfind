@@ -269,13 +269,15 @@ def init(node_dir, assignment, log=print) -> int:
     if info and info["settings"] != doc["settings"]:
         raise SystemExit(f"the main campaign's search settings changed since this node began: {info['settings']} "
                          f"-> {doc['settings']}; start a new node directory")
+    unfinished = _unfinished_fields(db)  # earlier assignments' fields not done yet: part of this batch too
     with db:
         n = sum(db.execute("INSERT OR IGNORE INTO fields (id, ra, dec, elon, elat, ord) VALUES (?,?,?,?,?,?)",
                            (f["id"], f["ra"], f["dec"], f["elon"], f["elat"], f["ord"])).rowcount
                 for f in doc["fields"])
     info = info or {"name": doc["node"], "main": doc["main"], "main_host": doc.get("main_host"),
                     "settings": doc["settings"], "assignments": []}
-    info["assignments"].append({"made": doc["made"], "fields": len(doc["fields"]), "new": n})
+    info["assignments"].append({"made": doc["made"], "fields": len(doc["fields"]), "new": n,
+                                "batch": sorted(unfinished | {f["id"] for f in doc["fields"]})})
     _set_meta(db, NODE_META, info)
     if "prior" in doc:
         (node_dir / C.PRIOR_NAME).write_text(json.dumps(doc["prior"]))
@@ -294,21 +296,43 @@ def node_settings(db, s: "C.Settings", log=print) -> None:
             setattr(s, k, v)
 
 
+def _unfinished_fields(db) -> set:
+    """Fields not finished yet: not started, or listed with a visit still to search."""
+    return {r[0] for r in db.execute(
+        "SELECT id FROM fields f WHERE status NOT IN ('listed','empty') OR EXISTS "
+        "(SELECT 1 FROM visits v WHERE v.field_id=f.id AND v.redo=0 AND v.status NOT IN ('done','failed'))")}
+
+
 def progress(node_dir, window_hours: float = 6.0) -> dict:
-    """How far a node's campaign has got: fields and visits done, the
-    estimated total (fields not listed yet at the listed ones' visits per
-    field), the share done, visits per hour over the last ``window_hours``
-    (or since the start) and the hours left at that pace."""
+    """How far a node's campaign has got with its current batch (the
+    latest assignment's fields and those of earlier ones still unfinished
+    when it was added; every field for a node set up before batches were
+    recorded): fields and visits done, the estimated total (fields not
+    listed yet at the listed ones' visits per field), the share done,
+    visits per hour over the last ``window_hours`` (or since the start;
+    the node's pace, every field) and the hours left at that pace.
+    ``all_visits_done``: searched over every assignment."""
     if not (Path(node_dir) / C.DB_NAME).exists():
         raise SystemExit(f"{node_dir}: no campaign here (the node's directory, e.g. ~/neofind/meteorwrong)")
     db = C.connect(Path(node_dir).resolve())
-    q = lambda s, a=(): db.execute(s, a).fetchone()[0]
-    fields = {r[0]: r[1] for r in db.execute("SELECT status, COUNT(*) FROM fields GROUP BY status")}
-    visits = {r[0]: r[1] for r in db.execute("SELECT status, COUNT(*) FROM visits WHERE redo=0 GROUP BY status")}
-    n_fields = sum(fields.values())
+    info = node_info(db) or {}
+    batch = set((info.get("assignments") or [{}])[-1].get("batch") or [])
+    fstat = {r[0]: r[1] for r in db.execute("SELECT id, status FROM fields")}
+    vrows = db.execute("SELECT field_id, status FROM visits WHERE redo=0").fetchall()
+    all_done = sum(1 for _, st in vrows if st == "done")
+    if batch:
+        fstat = {i: st for i, st in fstat.items() if i in batch}
+        vrows = [r for r in vrows if r[0] in batch]
+    fields, visits, open_fields = {}, {}, set()
+    for st in fstat.values():
+        fields[st] = fields.get(st, 0) + 1
+    for fid, st in vrows:
+        visits[st] = visits.get(st, 0) + 1
+        if st not in ("done", "failed"):
+            open_fields.add(fid)
+    n_fields = len(fstat)
     listed = fields.get("listed", 0) + fields.get("empty", 0)
-    complete = q("SELECT COUNT(*) FROM fields f WHERE status IN ('listed','empty') AND NOT EXISTS "
-                 "(SELECT 1 FROM visits v WHERE v.field_id=f.id AND v.status NOT IN ('done','failed'))")
+    complete = sum(1 for i, st in fstat.items() if st in ("listed", "empty") and i not in open_fields)
     finished = visits.get("done", 0) + visits.get("failed", 0)
     known = sum(visits.values())
     vpf = known / listed if listed else None
@@ -330,7 +354,8 @@ def progress(node_dir, window_hours: float = 6.0) -> dict:
             "fraction_done": finished / total if total else 0.0,
             "visits_per_hour": round(rate, 2) if rate else None,
             "hours_left": round(left / rate, 1) if rate and left is not None else None,
-            "last_searched": max(recent) if recent else None}
+            "last_searched": max(recent) if recent else None,
+            "batch": bool(batch), "all_visits_done": all_done}
 
 
 def progress_line(p: dict, width: int = 30) -> str:
@@ -361,6 +386,9 @@ def print_progress(node_dir, watch: float = 0.0) -> None:
             print(f"  visits: {p['visits_done']} searched, {p['visits_failed']} failed, "
                   f"{p['visits_known'] - p['visits_done'] - p['visits_failed']} queued; "
                   f"{p['visits_per_field'] or '?'} per field so far, ~{p['visits_total_est'] or '?'} in all")
+            if p["batch"] and p["all_visits_done"] != p["visits_done"]:
+                print(f"  (this batch: the latest assignment and the fields left from earlier ones; "
+                      f"{p['all_visits_done']} visits searched over every assignment)")
             if p["last_searched"]:
                 ago = (time.time() - p["last_searched"]) / 60
                 print(f"  last visit searched {ago:.0f} min ago")

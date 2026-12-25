@@ -129,3 +129,24 @@ def test_a_node_says_how_far_it_has_got(tmp_path):
     assert abs(p["fraction_done"] - 3 / 8) < 1e-9
     assert p["visits_per_hour"] and abs(p["hours_left"] - 5 / p["visits_per_hour"]) < 0.1
     assert "37.5%" in N.progress_line(p) and "fields 1/4 complete" in N.progress_line(p)
+
+
+def test_progress_starts_again_with_a_new_assignment(tmp_path):
+    out, db = _main(tmp_path)
+    node = tmp_path / "node"
+    N.init(node, N.assign(out, "meteorwrong", 2, log=lambda *x: None), log=lambda *x: None)
+    ndb = C.connect(node)
+    a, b = [r[0] for r in ndb.execute("SELECT id FROM fields ORDER BY id")]
+    now = __import__("time").time()
+    with ndb:  # field a finished (2 visits), b listed with one of its 2 visits still to search
+        for f, sts in ((a, ("done", "done")), (b, ("done", "listed"))):
+            ndb.execute("UPDATE fields SET status='listed', n_visits=2 WHERE id=?", (f,))
+            for j, st in enumerate(sts):
+                ndb.execute("INSERT INTO visits (dir, field_id, mjd, status, searched_at) VALUES (?,?,?,?,?)",
+                            (f"v{f}_{j}", f, 55256.5 + j, st, now - 3600 * (j + 1) if st == "done" else None))
+    assert abs(N.progress(node)["fraction_done"] - 3 / 4) < 1e-9
+    N.init(node, N.assign(out, "meteorwrong", 2, log=lambda *x: None), log=lambda *x: None)
+    p = N.progress(node)  # the new 2 fields and b; a (finished before) left out
+    assert p["fields"] == 3 and p["fields_complete"] == 0 and p["fields_not_started"] == 2
+    assert p["visits_done"] == 1 and p["all_visits_done"] == 3
+    assert abs(p["fraction_done"] - 1 / 6) < 1e-9  # 1 of b's 2 done; ~2 visits per field for the other two
