@@ -836,3 +836,26 @@ def test_search_runs_the_orbit_step_after_the_gate(tmp_path, monkeypatch):
     camp.search_visit(0, str(tmp_path / "v"), redo=True)
     assert [r[1] for r in ran] == ["gate", "orbit", "sheets"]
 
+
+
+def test_result_tabs_can_be_ordered(tmp_path):
+    camp = _campaign(tmp_path)
+    d3, _ = _visit(tmp_path, [_det(25.0, 10.0, score=12.0), _det(25.1, 10.3, score=30.0),
+                              _det(25.2, 10.3, score=20.0)])
+    camp.sql("INSERT INTO visits (dir, field_id, status) VALUES (?, 1, 'searching')", (str(d3),))
+    camp.record(str(d3), 300.0)
+    rv = R.Reviewer(camp.out)
+    assert [c["det"] for c in rv.candidates("all", sort="score")] == [1, 2, 0]
+    shuffled = [c["det"] for c in rv.candidates("all")]
+    assert [c["det"] for c in rv.candidates("all", sort="p_real")] == shuffled  # withheld in All: ignored
+    assert [c["det"] for c in rv.candidates("todo", sort="score")] == [c["det"] for c in rv.candidates("todo")]
+    camp.sql("UPDATE candidates SET p_real = 0.9 - 0.3 * det")
+    for i, at in ((0, "2026-12-01T00:00:00"), (1, "2026-12-03T00:00:00"), (2, "2026-12-02T00:00:00")):
+        rv._review(camp.sql("SELECT id FROM candidates WHERE det=?", (i,))[0]["id"], "AB", "confirmed", at=at)
+    assert [c["det"] for c in rv.candidates("confirmed")] == [1, 2, 0]  # default: newest verdict first
+    assert [c["det"] for c in rv.candidates("confirmed", sort="reviewed_old")] == [0, 2, 1]
+    assert [c["det"] for c in rv.candidates("confirmed", sort="p_real")] == [0, 1, 2]
+    assert [c["det"] for c in rv.candidates("confirmed", sort="score")] == [1, 2, 0]
+    assert [c["det"] for c in rv.candidates("confirmed", sort="bogus")] == [1, 2, 0]
+    for k in R.SORTS:  # every order is valid SQL
+        assert len(rv.candidates("confirmed", sort=k)) == 3

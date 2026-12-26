@@ -73,6 +73,21 @@ ORDER = {"all": SHUFFLE, "results": "reviewed DESC",
          "notcat": "COALESCE(p_real, -1) DESC, score DESC",  # possible discoveries: likeliest real first (``rank``)
          "likely": "COALESCE(p_real, -1) DESC, score DESC"}
 BLIND_VIEWS = ("todo", "all")  # no catalogue match shown
+FOUND = "(SELECT v.searched_at FROM visits v WHERE v.dir=candidates.visit_dir)"  # when the search found it
+SORTS = {  # the page's "Order" menu (not in To review): key -> ORDER BY, highest / newest first
+    "score": "score DESC, id",
+    "p_real": "p_real IS NULL, p_real DESC, score DESC",
+    "found": f"COALESCE({FOUND}, -1) DESC, id DESC",  # the subquery once a row: ~10x faster than twice
+    "found_old": f"COALESCE({FOUND}, 1e18), id",
+    "reviewed": "reviewed IS NULL, reviewed DESC",
+    "reviewed_old": "reviewed IS NULL, reviewed",
+    "observed": "t_ref",
+    "rate": "rate DESC",
+    "frames": "n_frames DESC, score DESC",
+    "w4": "w4_score IS NULL, w4_score DESC",
+    "bright": "mag IS NULL, mag",
+}
+BLIND_SORTS = ("score", "found", "found_old", "observed", "rate", "frames")  # All: nothing the blind view withholds
 KNOWN_PER_UNKNOWN = 2  # "To review": the catalogued detections kept per one not catalogued
 CLAIM_S = 600  # s: a detection on a reviewer's screen is held for them this long
 RANK_EVERY = 300  # s: how often the result tabs score new detections with the ranking model
@@ -184,11 +199,13 @@ class Reviewer:
                               if r.get("new") and r.get("earlier") and r.get("ident") != "inconsistent"})
         return self._pre[1]
 
-    def candidates(self, view: str, reviewer: str = None, by: str = None):
+    def candidates(self, view: str, reviewer: str = None, by: str = None, sort: str = None):
         """The detections in ``view``; the catalogue match in all but the
         blind views. ``reviewer``: who is asking (the blind views put the
         ones on another reviewer's screen last); ``by``: only those this
-        reviewer judged (the other views), with every reviewer's verdict."""
+        reviewer judged (the other views), with every reviewer's verdict;
+        ``sort``: a ``SORTS`` order instead of the view's own (not in To
+        review; in All only ``BLIND_SORTS``)."""
         view = view if view in VIEWS or view == "todo" else "todo"
         self.propagate_verdicts()  # repeats found since their object was reviewed
         self.confirm_strong_catalogued()  # catalogued and strong: no review needed
@@ -205,9 +222,12 @@ class Reviewer:
         cond, args = VIEWS[q], ()
         if by and not blind:
             cond, args = f"({cond}) AND id IN (SELECT cid FROM reviews WHERE reviewer=?)", (by,)
+        order = ORDER.get(q, "reviewed DESC")
+        if sort in SORTS and view != "todo" and (not blind or sort in BLIND_SORTS):
+            order = SORTS[sort]
         with self.lock:
             rows = self.db.execute(f"SELECT {', '.join(cols)} FROM candidates WHERE {cond} "
-                                   f"ORDER BY {ORDER.get(q, 'reviewed DESC')}", args).fetchall()
+                                   f"ORDER BY {order}", args).fetchall()
             rows = [dict(r) for r in rows if keep is None or r["id"] in keep]
             if not blind:
                 revs = {}
@@ -940,7 +960,7 @@ def make_handler(rv: Reviewer):
             if u.path == "/api/state":
                 return self._send(200, rv.state(me))
             if u.path == "/api/candidates":
-                return self._send(200, rv.candidates(q.get("view", ["todo"])[0], me, by))
+                return self._send(200, rv.candidates(q.get("view", ["todo"])[0], me, by, q.get("sort", [None])[0]))
             if u.path == "/api/results":
                 return self._send(200, rv.results(by))
             if u.path == "/api/reviewers":
@@ -1083,8 +1103,8 @@ button.act:hover{border-color:var(--accent)}
 #plots{padding:16px;position:relative}#plots[hidden]{display:none}
 #me{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--mute)}#me b{color:var(--ink);font-size:14px;letter-spacing:.04em}
 #me button{font-size:12px;padding:2px 9px}
-#byTog{display:flex;gap:5px;align-items:center;font-size:12px;color:var(--mute)}#byTog[hidden]{display:none}
-#byTog select{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:2px 4px}
+#byTog,#sortTog{display:flex;gap:5px;align-items:center;font-size:12px;color:var(--mute)}#byTog[hidden],#sortTog[hidden]{display:none}
+#byTog select,#sortTog select{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:2px 4px}
 #revs{padding:16px}#revs[hidden]{display:none}
 #revs table{border-collapse:collapse;font-size:13px;font-variant-numeric:tabular-nums;margin-top:10px}
 #revs td,#revs th{border-bottom:1px solid var(--line);padding:5px 10px;text-align:right;vertical-align:middle}
@@ -1208,6 +1228,7 @@ dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:14px;flex-
   <button data-v="plots" title="Completeness, motion, the detections not catalogued, and astrometry">Plots <span></span></button>
  </div>
  <label id="byTog" hidden title="Only the detections this reviewer judged (the result tabs and the sky map); each detection shows every reviewer's verdict"><span>Judged by</span><select id="bySel"><option value="">everyone</option></select></label>
+ <label id="sortTog" hidden title="The order of the list in this tab (each tab remembers its own). In All, only orders that give nothing away: no P(real) or verdict order there"><span>Order</span><select id="sortSel"></select></label>
  <label id="allTog" title="Show every detection not discarded in the sky map, plots and PDF report, including the ones not reviewed yet (catalogued ones drawn as confirmed, the others as likely). This shows which of them are catalogued, so it gives away the answer for cards still waiting. Off: only confirmed (and likely) ones."><input type="checkbox" id="allOn"> Include not reviewed</label>
  <a class="act" id="reportBtn" href="/report.pdf?likely=1" download title="A PDF of the results and the significant findings: summary, the detections not catalogued, every plot, the asteroids seen before discovery">PDF report</a>
  <button class="act" id="exportBtn" title="ADES PSV file of the confirmed detections not catalogued, to submit to the MPC">Export for MPC</button>
@@ -1384,6 +1405,21 @@ let view="todo", items=[], sel=0, zoom=1, reveal=null, game=null, me=null, claim
 try{me=sessionStorage.getItem("neofind.me")}catch(e){}
 const enc=encodeURIComponent, byV=()=>$("#bySel").value, byQ=()=>byV()?"&by="+enc(byV()):"", meQ=()=>me?"&reviewer="+enc(me):"";
 const RESULT_VIEWS=["confirmed","likely","notcat","rejected","results","disputed","skymap"];
+const SORT_VIEWS=["all","confirmed","likely","notcat","rejected","results","disputed"]; // not To review
+const SORTS=[["score","score, highest first"],["p_real","P(real), highest first"],["found","found, newest first"],["found_old","found, oldest first"],
+ ["reviewed","verdict given, newest first"],["reviewed_old","verdict given, oldest first"],["observed","observation date"],["rate","rate, fastest first"],
+ ["frames","frames, most first"],["w4","W4 score, highest first"],["bright","W3 magnitude, brightest first"]];
+const BLIND_SORTS=["score","found","found_old","observed","rate","frames"]; // as the server's: nothing the blind All tab withholds
+const SORT_DEFAULT={all:"random (default)",likely:"P(real) (default)",notcat:"P(real) (default)"};
+const sortKey=v=>"neofind.sort."+v;
+function fillSort(){
+ const on=SORT_VIEWS.includes(view); $("#sortTog").hidden=!on; if(!on)return;
+ const opts=SORTS.filter(([k])=>view!=="all"||BLIND_SORTS.includes(k));
+ $("#sortSel").innerHTML=`<option value="">${SORT_DEFAULT[view]||"verdict given, newest first (default)"}</option>`+opts.map(([k,l])=>`<option value="${k}">${l}</option>`).join("");
+ let v=""; try{v=localStorage.getItem(sortKey(view))||""}catch(e){}
+ $("#sortSel").value=opts.some(([k])=>k===v)?v:"";
+}
+const sortQ=()=>SORT_VIEWS.includes(view)&&$("#sortSel").value?"&sort="+enc($("#sortSel").value):"";
 const VNAME={confirmed:"confirmed",likely:"likely",rejected:"discarded"};
 const vname=o=>o.unreviewed?"not reviewed":VNAME[o.verdict];
 const $=s=>document.querySelector(s);
@@ -1447,7 +1483,7 @@ function revealHtml(){
 async function load(keep){
  const cur=items[sel]&&items[sel].id;
  const tok=load.tok=(load.tok||0)+1;
- const got=await api("/api/candidates?view="+view+meQ()+(isBlind(view)?"":byQ()));
+ const got=await api("/api/candidates?view="+view+meQ()+(isBlind(view)?"":byQ())+sortQ());
  if(tok!==load.tok) return; // a newer load (another tab or filter) replaced this one
  items=got;
  if(keep&&cur!=null){const i=items.findIndex(x=>x.id===cur); sel=i>=0?i:Math.min(sel,items.length-1)} else sel=Math.min(sel,Math.max(0,items.length-1));
@@ -1674,10 +1710,11 @@ document.addEventListener("keydown",e=>{
 function showTab(v){
  document.querySelectorAll("#tabs button").forEach(x=>x.classList.toggle("on",x.dataset.v===v));
  view=v; sel=0; $("main").hidden=v==="skymap"||v==="plots"||v==="reviewers"; $("#sky").hidden=v!=="skymap"; $("#plots").hidden=v!=="plots";
- $("#revs").hidden=v!=="reviewers"; $("#byTog").hidden=!RESULT_VIEWS.includes(v)}
+ $("#revs").hidden=v!=="reviewers"; $("#byTog").hidden=!RESULT_VIEWS.includes(v); fillSort()}
 document.querySelectorAll("#tabs button").forEach(b=>b.onclick=async()=>{
  showTab(b.dataset.v); if(view==="skymap") return drawSky(); if(view==="plots") return drawPlots(); if(view==="reviewers") return drawReviewers();
  if(view==="results") await loadResults(); load(false)});
+$("#sortSel").onchange=()=>{try{localStorage.setItem(sortKey(view),$("#sortSel").value)}catch(e){} sel=0; load(false)};
 $("#bySel").onchange=async()=>{if(view==="skymap") return drawSky(); if(view==="results") await loadResults(); if(RESULT_VIEWS.includes(view)) load(false)};
 async function drawReviewers(){
  const R=await api("/api/reviewers"), el=$("#revs");
